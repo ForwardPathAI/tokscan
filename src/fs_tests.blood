@@ -1,0 +1,54 @@
+namespace tokscan
+
+test "reads .jsonl.zst and refuses a broken one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let good = std.path.join(tmp.path(), "a.jsonl.zst")
+        std.sys.Fs.write(good, std.compress.zstd.compress("{}\n"))?
+        assert std.text.from_utf8_lossy(read_log(good)?) == "{}\n"
+        let bad = std.path.join(tmp.path(), "b.jsonl.zst")
+        std.sys.write_text(bad, "not zstd")?
+        let failed = try { let _ = read_log(bad)?; false } catch { Fail { .. } => true }
+        assert failed
+    }
+}
+
+test "list_files finds nested logs by suffix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "2026/11"))?
+        std.sys.write_text(std.path.join(tmp.path(), "2026/11/a.jsonl"), "{}")?
+        std.sys.write_text(std.path.join(tmp.path(), "2026/11/a.txt"), "{}")?
+        let got = list_files(tmp.path(), [".jsonl"])
+        assert got.len() == 1
+        assert got[0].rel == "2026/11/a.jsonl"
+        assert got[0].size == 2
+    }
+}
+
+test "one lock holder at a time; a dead holder's lock is taken over" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let path = std.path.join(tmp.path(), "sync.lock")
+        assert take_lock(path)?
+        assert !take_lock(path)?
+        release_lock(path)
+        assert !exists(path)
+        std.sys.write_text(path, "999999999")?
+        assert take_lock(path)?
+        release_lock(path)
+    }
+}
+
+test "run_quiet returns trimmed output and success" {
+    provide { std.sys.Host } {
+        let (ok, out) = run_quiet(["git", "--version"])
+        assert ok
+        assert out.starts_with("git version")
+        assert !run_quiet(["git", "no-such-command"]).0
+        assert !run_quiet(["tokscan-no-such-program"]).0
+    }
+}

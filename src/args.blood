@@ -1,0 +1,32 @@
+namespace tokscan
+
+/// Parsed `--name value`, `--name=value` and bare `--flag` options.
+pub struct Args { priv values: Map<str, str> }
+
+pub fn Args.get(a: Args, name: str) -> Option<str> { a.values.lookup(name) }
+pub fn Args.has(a: Args, name: str) -> bool { a.values.contains(name) }
+
+/// `valued` options take a value; `flags` don't. Anything else is an error.
+pub fn parse_args(argv: [str], valued: Vec<str>, flags: Vec<str>) -> Args fails { Fail } {
+    let out = Args { values: Map.new() }
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if !arg.starts_with("--") { fail Fail { msg: "unexpected argument: $arg" } }
+        let eq = arg.find("=") ?? arg.len()
+        let name = arg[2..std.num.max(eq, 2)].clone()
+        if flags.contains(name) && eq == arg.len() {
+            out.values.insert(name, "")
+        } else if !valued.contains(name) {
+            fail Fail { msg: "unknown option: $arg" }
+        } else if eq < arg.len() {
+            out.values.insert(name, arg[eq + 1..arg.len()].clone())
+        } else {
+            if i >= argv.len() { fail Fail { msg: "--$name needs a value" } }
+            out.values.insert(name, argv[i].clone())
+            i += 1
+        }
+    }
+    out
+}

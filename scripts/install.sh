@@ -58,6 +58,7 @@ fi
 rm -f "$dir/checksums.txt"
 
 chmod +x "$tmp"
+"$tmp" version >/dev/null 2>&1 || { rm -f "$tmp"; err "$asset does not run on this machine (macOS needs 14.4 or newer)"; }
 mv -f "$tmp" "$dir/tokscan"
 
 # Put it on PATH via ~/.local/bin when that exists, else tell the user.

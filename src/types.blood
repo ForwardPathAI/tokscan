@@ -1,0 +1,52 @@
+namespace tokscan
+
+/// An error with a message for the user.
+@derive(Eq)
+pub struct Fail { pub msg: str }
+
+impl std.Show for Fail {
+    fn show(x: Self, mut s: str) { s.push(x.msg) }
+}
+
+@derive(Copy, Eq)
+pub enum Tool { Claude, Codex, Opencode }
+
+pub fn Tool.name(t: Tool) -> str {
+    match t {
+        .Claude => "claude"
+        .Codex => "codex"
+        .Opencode => "opencode"
+    }
+}
+
+pub fn Tool.parse(s: str) -> Option<Tool> {
+    if s == "claude" { return .Some(.Claude) }
+    if s == "codex" { return .Some(.Codex) }
+    if s == "opencode" { return .Some(.Opencode) }
+    .None
+}
+
+/// One model call (or one Codex token_count delta).
+pub struct Call {
+    /// ISO 8601 UTC.
+    pub ts: str
+    pub tool: Tool
+    /// Stable id of where this call came from: file key or `<opencode db key>#<session>`. Never sent.
+    pub source: str
+    /// "native" or "wsl:<distro>". Decides how cwd paths are resolved.
+    pub env: str
+    pub session: str = ""
+    pub model: str = ""
+    pub cwd: str = ""
+    pub branch: str = ""
+    /// Uncached input.
+    pub input: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write_5m: i64 = 0
+    pub cache_write_1h: i64 = 0
+    /// Includes reasoning / thinking.
+    pub output: i64 = 0
+    /// API-equivalent USD. Set by the source if it records cost (OpenCode), else by pricing.
+    pub cost: Option<f64> = .None
+    pub repo: str = ""
+}

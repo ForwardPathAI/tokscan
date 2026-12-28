@@ -1,0 +1,109 @@
+namespace tokscan
+
+/// A home folder whose agent logs we scan. On Windows we also scan WSL homes.
+pub struct Root {
+    /// "native" | "wsl:<distro>"
+    pub env: str
+    /// Path as seen from this process.
+    pub home: str
+    pub distro: str = ""
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } { std.sys.home_dir() ?? "" }
+
+pub fn tokscan_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("TOKSCAN_HOME") ?? std.path.join(home_dir(), ".tokscan")
+}
+
+pub fn state_path(name: str) -> str needs { std.sys.Env } { std.path.join(tokscan_dir(), name) }
+
+pub fn exists(p: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(p) ?? false }
+
+pub fn roots() -> Vec<Root> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<Root> = [Root { env: "native", home: home_dir() }]
+    if is_windows() && !(std.sys.Env.var("TOKSCAN_NO_WSL") == .Some("1")) { add_wsl_roots(mut out) }
+    out
+}
+
+/// `wsl.exe --list --quiet` prints UTF-16LE.
+pub fn parse_wsl_list(raw: [u8]) -> Vec<str> {
+    let units: Vec<u16> = []
+    let r = std.bytes.Reader.new(raw)
+    while r.u16_le() is .Some(u) { if u != 0 && u != 0xFEFF { units.push(u) } }
+    let text = std.utf16.utf16_to_utf8_lossy(units)
+    [l.trim() for l in text.lines() if !l.trim().is_empty() && !std.text.lower(l.trim()).starts_with("docker-desktop")]
+}
+
+priv fn wsl_distros() -> Vec<str> needs { std.sys.Process } {
+    try {
+        let runs = std.sys.run_capture_batch([capture_command(["wsl.exe", "--list", "--quiet"])], 1)?
+        if runs.len() == 1 && runs[0].status is .Code(0) { parse_wsl_list(runs[0].stdout) } else { [] }
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn add_wsl_roots(mut out: Vec<Root>) needs { std.sys.Fs, std.sys.Process } {
+    for distro in wsl_distros() {
+        for host in ["\\\\wsl.localhost\\", "\\\\wsl$$\\"] {
+            let base = "$host$distro"
+            let users = try { std.sys.Fs.list("$base\\home")? } catch { std.sys.IoError { .. } => continue }
+            for u in users { out.push(Root { env: "wsl:$distro", home: "$base\\home\\${u.name}", distro: distro.clone() }) }
+            if exists("$base\\root\\.claude") || exists("$base\\root\\.codex") {
+                out.push(Root { env: "wsl:$distro", home: "$base\\root", distro: distro.clone() })
+            }
+            break
+        }
+    }
+}
+
+/// `parts` is a relative path with forward slashes.
+priv fn under(r: Root, parts: str) -> str {
+    if r.env == "native" && !is_windows() { return std.path.join(r.home, parts) }
+    "${r.home}\\${parts.replace("/", "\\")}"
+}
+
+priv fn existing(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in paths { if !out.contains(p) && exists(p) { out.push(p.clone()) } }
+    out
+}
+
+pub fn claude_dirs(r: Root) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let c: Vec<str> = []
+    if r.env == "native" {
+        if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(v) {
+            for d in split_list(v) { c.push(std.path.join(d, "projects")) }
+        }
+    }
+    c.push(under(r, ".claude/projects"))
+    c.push(under(r, ".config/claude/projects"))
+    existing(c)
+}
+
+pub fn codex_home(r: Root) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = under(r, ".codex")
+    if r.env == "native" { dir = std.sys.Env.var_non_empty("CODEX_HOME") ?? dir }
+    if exists(dir) { .Some(dir) } else { .None }
+}
+
+pub fn opencode_dbs(r: Root) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let c: Vec<str> = []
+    if r.env == "native" {
+        if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(d) { c.push(std.path.join(std.path.join(d, "opencode"), "opencode.db")) }
+    }
+    c.push(under(r, ".local/share/opencode/opencode.db"))
+    if r.env == "native" {
+        for name in ["LOCALAPPDATA", "APPDATA"] {
+            if std.sys.Env.var_non_empty(name) is .Some(d) { c.push(std.path.join(std.path.join(d, "opencode"), "opencode.db")) }
+        }
+    }
+    existing(c)
+}
+
+/// Translate a path recorded inside WSL (/home/x/repo) to one this process can read.
+pub fn host_path(r: Root, p: str) -> str {
+    if r.env == "native" || r.distro.is_empty() || !p.starts_with("/") { return p.clone() }
+    // \\host\distro\home\user -> \\host\distro
+    let parts = r.home.split("\\")
+    if parts.len() < 4 { return p.clone() }
+    "\\\\${parts[2]}\\${parts[3]}${p.replace("/", "\\")}"
+}

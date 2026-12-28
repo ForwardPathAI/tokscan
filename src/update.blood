@@ -1,0 +1,75 @@
+namespace tokscan
+
+@derive(std.Json)
+priv struct Release { priv tag_name: str }
+
+/// Numeric X.Y.Z of a version, ignoring a leading "v" and any suffix.
+priv fn version_part(v: str, i: u64) -> u64 {
+    let bare = if v.starts_with("v") { v[1..v.len()].clone() } else { v.clone() }
+    let parts = bare.replace("-", ".").split(".")
+    if i < parts.len() { std.num.parse_u64(parts[i]) ?? 0 } else { 0 }
+}
+
+pub fn newer(a: str, b: str) -> bool {
+    for i in 0..3 {
+        let x = version_part(a, i)
+        let y = version_part(b, i)
+        if x != y { return x > y }
+    }
+    false
+}
+
+/// The SHA-256 listed for `asset` in checksums.txt.
+pub fn checksum_for(sums: str, asset: str) -> Option<str> {
+    for l in sums.lines() {
+        let f = l.split_whitespace()
+        if f.len() == 2 && f[1] == asset { return .Some(std.text.lower(f[0])) }
+    }
+    .None
+}
+
+/// Replace this binary with the latest release, checked against checksums.txt. Returns the new
+/// version, or None if already current.
+pub fn update() -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let bin = self_path()?
+    let text = get_text("https://api.github.com/repos/$RELEASE_REPO/releases/latest", 15)?
+    let tag = try { std.json.decode<Release>(text)?.tag_name } catch { std.json.Bad { .. } => fail Fail { msg: "unexpected reply from GitHub" } }
+    if !newer(tag, VERSION) { return .None }
+
+    let base = "https://github.com/$RELEASE_REPO/releases/download/$tag"
+    let sums = get_text("$base/checksums.txt", 15)?
+    let want = checksum_for(sums, ASSET) ?? fail Fail { msg: "no checksum for $ASSET in $tag" }
+    // Keep .exe last on Windows, or the trial run below can't start it.
+    let tmp = if is_windows() { "$bin.new.exe" } else { "$bin.new" }
+    errdefer { std.sys.Fs.remove(tmp) ?? () }
+    download("$base/$ASSET", tmp, 300)?
+    if std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(tmp)?)) != want { fail Fail { msg: "checksum mismatch for $ASSET $tag" } }
+    if !is_windows() {
+        let (ok, _) = run_quiet(["chmod", "755", tmp.clone()])
+        if !ok { fail Fail { msg: "could not make $tmp executable" } }
+    }
+    // A build that won't start here (old OS or CPU) could never update itself again. Keep this one.
+    let (runs, _) = run_quiet([tmp.clone(), "version"])
+    if !runs { fail Fail { msg: "$tag does not run on this machine; keeping $VERSION" } }
+
+    if is_windows() { swap_windows(bin, tmp)? } else { std.sys.Fs.rename(tmp, bin)? }
+    .Some(tag)
+}
+
+/// Windows can't overwrite a running exe, but it can rename it. Roll back if the swap fails.
+priv fn swap_windows(bin: str, tmp: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = dir_name(bin, true)
+    let old_prefix = "${bin[dir.len() + 1..bin.len()]}.old"
+    for e in std.sys.Fs.list(dir)? {
+        // One still running from an earlier update fails to delete; cleaned up next time.
+        if e.name.starts_with(old_prefix) { std.sys.Fs.remove("$dir\\${e.name}") ?? () }
+    }
+    let old = "$bin.old-${now_ms()}"
+    std.sys.Fs.rename(bin, old)?
+    try { std.sys.Fs.rename(tmp, bin)? } catch {
+        e => {
+            if !exists(bin) { std.sys.Fs.rename(old, bin)? }
+            fail e
+        }
+    }
+}

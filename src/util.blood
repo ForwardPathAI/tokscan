@@ -1,0 +1,78 @@
+namespace tokscan
+
+pub const HOUR_MS: i64 = 3_600_000
+pub const DAY_MS: i64 = 86_400_000
+
+pub fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") ?? () }
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Like JavaScript's `toISOString`: "2026-11-04T14:00:00.000Z".
+pub fn iso_ms(ms: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 })
+    let out = std.time.format_date(dt.date)
+    out.push("T")
+    out.push_u64_pad_start(dt.time.hour.to_u64(), 2, std.text.Char('0'))
+    out.push(":")
+    out.push_u64_pad_start(dt.time.minute.to_u64(), 2, std.text.Char('0'))
+    out.push(":")
+    out.push_u64_pad_start(dt.time.second.to_u64(), 2, std.text.Char('0'))
+    out.push(".")
+    out.push_u64_pad_start(dt.time.nano.to_u64() / 1_000_000, 3, std.text.Char('0'))
+    out.push("Z")
+    out
+}
+
+pub fn parse_iso_ms(s: str) -> Option<i64> {
+    try { Option.Some(std.time.parse_rfc3339(s)?.ns / 1_000_000) } catch { std.Malformed { .. } => .None }
+}
+
+/// The first `n` bytes of `s`, or less if that would cut a character.
+pub fn prefix(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    s[0..s.floor_char_boundary(n)].clone()
+}
+
+pub fn pad_end(s: str, width: u64) -> str {
+    let out = s.clone()
+    for _ in std.text.char_count(s)..std.num.max(width, std.text.char_count(s)) { out.push(" ") }
+    out
+}
+
+pub fn pad_start(s: str, width: u64) -> str {
+    let out = ""
+    for _ in std.text.char_count(s)..std.num.max(width, std.text.char_count(s)) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// 1234567 -> "1,234,567"
+pub fn group_digits(digits: str) -> str {
+    let out = ""
+    let n = digits.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push(",") }
+        out.push_byte(digits.byte(i))
+    }
+    out
+}
+
+pub fn commas(n: u64) -> str { group_digits("$n") }
+
+pub fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+
+pub fn json_str(s: str) -> str { std.json.encode(s) }
+
+/// Split on commas, trim, drop empties.
+pub fn split_list(s: str) -> Vec<str> { [p.trim() for p in s.split(",") if !p.trim().is_empty()] }
+
+pub fn is_windows() -> bool { std.os.target() is .Windows }
+
+/// The name Node and earlier tokscan versions use for this OS.
+pub fn platform() -> str {
+    match std.os.target() {
+        .MacOs => "darwin"
+        .Windows => "win32"
+        _ => "linux"
+    }
+}

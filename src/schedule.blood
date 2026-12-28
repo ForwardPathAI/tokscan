@@ -1,0 +1,159 @@
+namespace tokscan
+
+const LABEL: str = "ai.forwardpath.tokscan"
+const TASK: str = "tokscan"
+
+/// This binary's real path. Refuses dev builds, so nobody schedules a throwaway binary.
+pub fn self_path() -> str needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    if ASSET.is_empty() { fail Fail { msg: "this only works from a release build (scripts/build.sh), not `blood run`." } }
+    let p = std.sys.Process.self_path()?
+    // ~/.local/bin/tokscan is a symlink; schedule and update the file it points to.
+    if is_windows() { p } else { std.sys.Fs.resolve(p)? }
+}
+
+pub fn install_schedule() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let bin = self_path()?
+    match std.os.target() {
+        .MacOs => install_launchd(bin)?
+        .Windows => install_windows(bin)?
+        _ => install_linux(bin)?
+    }
+}
+
+priv fn plist_path() -> str needs { std.sys.Env } { std.path.join(home_dir(), "Library/LaunchAgents/$LABEL.plist") }
+
+priv fn systemd_dir() -> str needs { std.sys.Env } { std.path.join(home_dir(), ".config/systemd/user") }
+
+priv fn gui_domain() -> str needs { std.sys.Process } {
+    let (_, uid) = run_quiet(["id", "-u"])
+    "gui/$uid"
+}
+
+/// Run a command whose failure the user should see.
+priv fn run_loud(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let (ok, out, err) = run_all(argv)
+    if !ok { std.sys.Stdio.eprintln("$out$err") }
+    ok
+}
+
+priv fn set_crontab(text: str) -> bool needs { std.sys.Process } {
+    try { run_with_input(capture_command(["crontab", "-"]), text)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+/// The user's crontab lines without ours.
+pub fn without_tokscan(crontab: str) -> Vec<str> { [l.clone() for l in crontab.lines() if !l.contains("# tokscan")] }
+
+pub fn uninstall_schedule() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let _ = run_quiet(["launchctl", "bootout", "${gui_domain()}/$LABEL"])
+        std.sys.Fs.remove(plist_path()) ?? ()
+        return "removed launchd agent"
+    }
+    if is_windows() {
+        let _ = run_quiet(["schtasks", "/Delete", "/TN", TASK.clone(), "/F"])
+        return "removed scheduled task"
+    }
+    let timer = std.path.join(systemd_dir(), "tokscan.timer")
+    if exists(timer) {
+        let _ = run_quiet(["systemctl", "--user", "disable", "--now", "tokscan.timer"])
+        std.sys.Fs.remove(timer) ?? ()
+        std.sys.Fs.remove(std.path.join(systemd_dir(), "tokscan.service")) ?? ()
+        let _ = run_quiet(["systemctl", "--user", "daemon-reload"])
+    }
+    let (ok, cur) = run_quiet(["crontab", "-l"])
+    if ok && cur.contains("# tokscan") { let _ = set_crontab("${std.text.join(without_tokscan(cur), "\n")}\n") }
+    "removed schedule"
+}
+
+priv fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+pub fn launchd_plist(bin: str, log_file: str) -> str {
+    let log_xml = xml(log_file)
+    let lines: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "  <key>Label</key><string>$LABEL</string>",
+        "  <key>ProgramArguments</key>",
+        "  <array><string>${xml(bin)}</string><string>sync</string><string>--quiet</string></array>",
+        "  <key>StartInterval</key><integer>900</integer>",
+        "  <key>RunAtLoad</key><true/>",
+        "  <key>ProcessType</key><string>Background</string>",
+        "  <key>LowPriorityIO</key><true/>",
+        "  <key>Nice</key><integer>10</integer>",
+        "  <key>StandardOutPath</key><string>$log_xml</string>",
+        "  <key>StandardErrorPath</key><string>$log_xml</string>",
+        "</dict>",
+        "</plist>",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn install_launchd(bin: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let plist = plist_path()
+    std.sys.Fs.make_dir_all(std.path.join(home_dir(), "Library/LaunchAgents"))?
+    std.sys.Fs.write_atomic(plist, launchd_plist(bin, state_path("launchd.log")))?
+    let domain = gui_domain()
+    let _ = run_quiet(["launchctl", "bootout", "$domain/$LABEL"])
+    if !run_loud(["launchctl", "bootstrap", domain, plist.clone()]) && !run_loud(["launchctl", "load", "-w", plist.clone()]) {
+        fail Fail { msg: "launchctl could not load $plist" }
+    }
+    "launchd agent $LABEL (every 15 min)"
+}
+
+priv fn install_linux(bin: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let (has_systemd, _) = run_quiet(["systemctl", "--user", "show-environment"])
+    if has_systemd {
+        let dir = systemd_dir()
+        std.sys.Fs.make_dir_all(dir)?
+        let quoted = bin.replace("\\", "\\\\").replace("\"", "\\\"")
+        std.sys.Fs.write_atomic(
+            std.path.join(dir, "tokscan.service"),
+            "[Unit]\nDescription=tokscan sync\n\n[Service]\nType=oneshot\nExecStart=\"$quoted\" sync --quiet\nNice=10\n",
+        )?
+        std.sys.Fs.write_atomic(
+            std.path.join(dir, "tokscan.timer"),
+            "[Unit]\nDescription=tokscan every 15 min\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=15min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n",
+        )?
+        let _ = run_loud(["systemctl", "--user", "daemon-reload"])
+        let _ = run_loud(["systemctl", "--user", "enable", "--now", "tokscan.timer"])
+        return "systemd user timer (every 15 min)"
+    }
+    let (ok, cur) = run_quiet(["crontab", "-l"])
+    let lines = if ok { without_tokscan(cur) } else { [] }
+    lines.push("*/15 * * * * '${bin.replace("'", "'\\''")}' sync --quiet >/dev/null 2>&1 # tokscan")
+    if !set_crontab("${std.text.join(lines, "\n")}\n") {
+        fail Fail { msg: "no systemd user session and crontab failed; run `tokscan sync` some other way" }
+    }
+    "cron (every 15 min)"
+}
+
+/// `conhost --headless` runs the console exe without flashing a window. Single quotes in a
+/// PowerShell '...' string are escaped by doubling.
+pub fn windows_task_script(bin: str) -> str {
+    let arg = "--headless \"$bin\" sync --quiet".replace("'", "''")
+    let lines: Vec<str> = [
+        "$$ErrorActionPreference = 'Stop'",
+        "$$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '$arg'",
+        "$$t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)",
+        "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew",
+        "Register-ScheduledTask -TaskName '$TASK' -Action $$a -Trigger $$t -Settings $$s -Description 'tokscan: AI token usage sync' -Force | Out-Null",
+        "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// PowerShell's -EncodedCommand: base64 of UTF-16LE.
+pub fn encode_powershell(script: str) -> str {
+    let raw: Vec<u8> = []
+    for u in std.utf16.utf8_to_utf16(script) { raw.push_u16_le(u) }
+    std.enc.base64_str(raw, .Standard)
+}
+
+priv fn install_windows(bin: str) -> str needs { std.sys.Process } fails { Fail } {
+    let (ok, out, err) = run_all(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encode_powershell(windows_task_script(bin))])
+    if !ok { fail Fail { msg: "Register-ScheduledTask failed: $out$err" } }
+    "scheduled task '$TASK' (every 15 min)"
+}

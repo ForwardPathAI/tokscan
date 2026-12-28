@@ -1,0 +1,136 @@
+namespace tokscan
+
+pub struct Collected {
+    pub calls: Vec<Call>
+    /// Files parsed successfully this run.
+    pub parsed: Vec<FileInfo>
+    /// How many files or OpenCode dbs failed to read: their watermarks stay put.
+    pub failed: u64
+    /// OpenCode dbs read successfully, by state key.
+    pub opencode_ok: Vec<str>
+    pub unpriced: std.Set<str>
+}
+
+priv struct Job { priv file: FileInfo, priv tool: Tool, priv env: str }
+
+priv struct JobResult { priv calls: Vec<Call>, priv hints: Vec<Hint>, priv error: Option<str> }
+
+priv fn run_job(j: Job) -> JobResult needs { std.sys.Fs } {
+    try {
+        let data = read_log(j.file.path)?
+        if j.tool == .Claude {
+            JobResult { calls: parse_claude(data, j.file.key, j.env), hints: [], error: .None }
+        } else {
+            let CodexParse { calls, hints } = parse_codex(data, j.file.key, j.env)
+            JobResult { calls, hints, error: .None }
+        }
+    } catch { Fail { msg } => JobResult { calls: [], hints: [], error: .Some(msg) } }
+}
+
+/// State key for a Codex log. Rollout file names carry a timestamp and thread id, and survive both
+/// archiving (sessions/ -> archived_sessions/) and compression (.zst).
+pub fn codex_key(env: str, rel: str) -> str {
+    let at = std.text.rfind(rel, "/") ?? std.u64.MAX
+    let name = rel[at.wrapping_add(1)..rel.len()].clone()
+    if name.ends_with(".zst") { name = name[0..name.len() - 4].clone() }
+    "$env|codex|$name"
+}
+
+priv fn find_jobs(root: Root, tools: Vec<Tool>, mut hints: Vec<Hint>) -> Vec<Job> needs { std.sys.Env, std.sys.Fs } {
+    let jobs: Vec<Job> = []
+    if tools.contains(.Claude) {
+        // Sessions never move inside projects/, so the relative path is stable.
+        // Two config dirs that alias each other give the same keys and collapse.
+        let found: Vec<FileInfo> = []
+        for dir in claude_dirs(root) {
+            for f in move list_files(dir, [".jsonl"]) {
+                found.push(FileInfo { path: f.path, key: "${root.env}|claude|${f.rel}", mtime_ms: f.mtime_ms, size: f.size })
+            }
+        }
+        for file in move dedupe_by_key(move found) { jobs.push(Job { file, tool: .Claude, env: root.env.clone() }) }
+    }
+    if tools.contains(.Codex) {
+        if codex_home(root) is .Some(home) {
+            for h in move codex_thread_hints(home) { hints.push(h) }
+            let sep = if home.contains("\\") { "\\" } else { "/" }
+            let found: Vec<FileInfo> = []
+            for sub in ["sessions", "archived_sessions"] {
+                for f in move list_files("$home$sep$sub", [".jsonl", ".jsonl.zst"]) {
+                    found.push(FileInfo { path: f.path, key: codex_key(root.env, f.rel), mtime_ms: f.mtime_ms, size: f.size })
+                }
+            }
+            for file in move dedupe_by_key(move found) { jobs.push(Job { file, tool: .Codex, env: root.env.clone() }) }
+        }
+    }
+    jobs
+}
+
+/// Read every log. `since_ms` skips files last modified before it. With `state`, also skip files
+/// unchanged since the last sync and OpenCode messages already sent.
+pub fn collect(since_ms: i64, tools: Vec<Tool>, state: Option<view State>, cutoff: str)
+    -> Collected needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let calls: Vec<Call> = []
+    let hints: Vec<Hint> = []
+    let parsed: Vec<FileInfo> = []
+    let failed: u64 = 0
+    let opencode_ok: Vec<str> = []
+    let all_roots = roots()
+
+    for root in all_roots {
+        let todo: Vec<Job> = []
+        for j in move find_jobs(root, tools, mut hints) {
+            if j.file.mtime_ms < since_ms.to_f64() { continue }
+            if state is .Some(s) { if s.unchanged(j.file) { continue } }
+            todo.push(j)
+        }
+        let results = std.tasks.par_map_dynamic(todo, 1, { j => run_job(j) })
+        let next: u64 = 0
+        for r in move results {
+            let file = todo[next].file.clone()
+            next += 1
+            if r.error is .Some(msg) {
+                std.sys.Stdio.eprintln("warn: skipped ${file.path}: $msg")
+                failed += 1
+                continue
+            }
+            parsed.push(file)
+            for c in move r.calls { calls.push(c) }
+            for h in move r.hints { hints.push(h) }
+        }
+
+        if !tools.contains(.Opencode) { continue }
+        for db in opencode_dbs(root) {
+            let key = "${root.env}|opencode|$db"
+            let since = since_ms
+            if state is .Some(s) { since = std.num.max(since, s.opencode_since(key, cutoff)) }
+            try {
+                let got = read_opencode(db, key, root.env, since)?
+                opencode_ok.push(key)
+                for c in move got { calls.push(c) }
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("warn: opencode db $db: ${bsqlite.error_text(e)}")
+                    failed += 1
+                }
+            }
+        }
+    }
+
+    let resolver = RepoResolver.new(move all_roots, hints)
+    // Resolve real folders before T3 worktrees so worktree names can borrow them.
+    for worktrees in [false, true] {
+        for c in calls { if t3_worktree(c.cwd).is_some() == worktrees { let _ = resolver.resolve(c.env, c.cwd) } }
+    }
+    let prices = load_prices()
+    let by_model: Map<str, Option<Price>> = Map.new()
+    let unpriced: std.Set<str> = std.Set.new()
+    for c in mut calls {
+        c.repo = resolver.resolve(c.env, c.cwd)
+        if !by_model.contains(c.model) { by_model.insert(c.model.clone(), find_price(prices, c.model)) }
+        if by_model.get_view(c.model) is .Some(known) {
+            if known is .Some(p) { c.cost = .Some(price_call(c, p)) }
+        }
+        if c.cost is .None { let _ = unpriced.insert("${c.tool.name()}:${if c.model.is_empty() { "?" } else { c.model }}") }
+    }
+    Collected { calls, parsed, failed, opencode_ok, unpriced }
+}

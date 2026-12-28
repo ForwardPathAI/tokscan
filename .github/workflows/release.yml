@@ -1,6 +1,8 @@
 name: release
 
-# Push a tag like v0.2.0 to publish binaries + installers as a GitHub release.
+# Push a tag like v0.2.0 to publish binaries + installers as a GitHub release. Installed copies
+# update themselves to it within a day. A tag with a suffix (v0.2.0-rc.1) publishes a pre-release,
+# which nobody gets unless they pin it.
 # Run manually (workflow_dispatch) to build and smoke-test without releasing.
 on:
   push:
@@ -8,45 +10,86 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    # One Linux box builds every target. Bun ad-hoc signs the macOS binaries
-    # when cross-compiling, which Apple Silicon requires.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+  # Blood links with the host's own system libraries, so each OS builds its own binary.
+  build:
+    strategy:
+      matrix:
+        include:
+          - { name: linux-x64, runner: blacksmith-4vcpu-ubuntu-2404 }
+          - { name: linux-arm64, runner: blacksmith-4vcpu-ubuntu-2404-arm }
+          - { name: darwin, runner: blacksmith-6vcpu-macos-15 }
+          - { name: windows-x64, runner: blacksmith-4vcpu-windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - run: bun install --frozen-lockfile
-      - run: bunx tsc --noEmit
-      - run: bun test
 
-      - name: Build all targets
+      - name: Install Blood
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang lld musl-dev
+          fi
+          scripts/get-blood.sh .blood
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$PWD/.blood"; else echo "$PWD/.blood"; fi >> "$GITHUB_PATH"
+
+      - run: blood pkg fetch
+      - run: blood --all-errors test
+
+      - name: Build
         env:
           TOKSCAN_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('0.0.0-ci.{0}', github.run_number) }}
           # PostHog project API key (write-only, so fine to embed). Repo secret, or variable as a fallback.
           TOKSCAN_POSTHOG_KEY: ${{ secrets.TOKSCAN_POSTHOG_KEY || vars.TOKSCAN_POSTHOG_KEY }}
         run: |
-          if [ -z "$TOKSCAN_POSTHOG_KEY" ] && [ "${{ github.ref_type }}" = tag ]; then
+          if [ -z "$TOKSCAN_POSTHOG_KEY" ] && [ "$GITHUB_REF_TYPE" = tag ]; then
             echo "::error::TOKSCAN_POSTHOG_KEY is not set; refusing to publish binaries that can't sync"
             exit 1
           fi
-          bun run scripts/build.ts
+          scripts/build.sh
+
+      - name: Smoke test
+        run: |
+          # The Mac runner is Apple Silicon and may lack Rosetta, so it runs only the arm64 build.
+          for f in dist/tokscan-*; do
+            [ "$f" = dist/tokscan-darwin-x64 ] && continue
+            "./$f" version
+            "./$f" report --days 1
+            "./$f" status
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tokscan-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tokscan-*
+          path: dist
+          merge-multiple: true
 
       - name: Checksums and installers
         run: |
+          for t in darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64.exe; do
+            [ -s "dist/tokscan-$t" ] || { echo "::error::missing tokscan-$t"; exit 1; }
+          done
           cp scripts/install.sh scripts/install.ps1 dist/
-          cd dist && sha256sum tokscan-* install.sh install.ps1 > checksums.txt && cat checksums.txt
-
-      - name: Smoke test (linux-x64)
-        run: |
-          ./dist/tokscan-linux-x64 version
-          ./dist/tokscan-linux-x64 report --days 1
-          ./dist/tokscan-linux-x64 status | grep -q "key set" && echo "PostHog key baked in"
-          file dist/*
+          cd dist && sha256sum tokscan-* install.sh install.ps1 > checksums.txt && cat checksums.txt && file ./*
 
       - uses: actions/upload-artifact@v4
         with:
@@ -57,4 +100,7 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/* --title "${{ github.ref_name }}" --generate-notes
+        run: |
+          pre=()
+          case "$GITHUB_REF_NAME" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes "${pre[@]}"

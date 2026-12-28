@@ -9,9 +9,17 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - run: bun install --frozen-lockfile
-      - run: bunx tsc --noEmit
-      - run: bun test
+      - name: Install Blood
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld musl-dev
+          scripts/get-blood.sh .blood
+          echo "$PWD/.blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood --all-errors check
+      - run: blood --all-errors test
+      - name: Build and smoke test
+        run: |
+          scripts/build.sh
+          ./dist/tokscan-linux-x64 version
+          ./dist/tokscan-linux-x64 report --days 1

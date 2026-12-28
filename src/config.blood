@@ -1,0 +1,63 @@
+namespace tokscan
+
+pub const RELEASE_REPO: str = "ForwardPathAI/tokscan"
+
+@derive(std.Json)
+pub struct Config {
+    @std.Json(omit_empty) pub email: Option<str> = .None
+    /// Repo prefixes reported by name. Anything else is sent as "(other)".
+    @std.Json(omit_empty) pub allow: Option<Vec<str>> = .None
+    @std.Json(rename: "posthogKey", omit_empty) pub posthog_key: Option<str> = .None
+    @std.Json(rename: "posthogHost", omit_empty) pub posthog_host: Option<str> = .None
+    @std.Json(rename: "autoUpdate", omit_empty) pub auto_update: Option<bool> = .None
+}
+
+pub struct Settings {
+    pub email: str
+    pub allow: Vec<str>
+    pub posthog_key: str
+    pub posthog_host: str
+    pub auto_update: bool
+}
+
+pub fn read_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    try { std.json.decode<Config>(std.sys.Fs.read_text(state_path("config.json"))?)? } catch { _ => Config {} }
+}
+
+pub fn write_config(c: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(tokscan_dir())?
+    std.sys.Fs.write_atomic(state_path("config.json"), "${std.json.encode_pretty(c)}\n")?
+}
+
+/// Environment first, then config.json, then `fallback`. Empty values count as unset.
+priv fn pick(name: str, saved: Option<str>, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(v) { return v.clone() }
+    if saved is .Some(v) { if !v.is_empty() { return v.clone() } }
+    fallback.clone()
+}
+
+pub fn settings() -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let c = read_config()
+    let allow: Vec<str> = if std.sys.Env.var("TOKSCAN_ALLOW") is .Some(v) {
+        split_list(v)
+    } else if c.allow is .Some(a) {
+        a.clone()
+    } else {
+        ["github.com/forwardpathai/"]
+    }
+    let email = pick("TOKSCAN_EMAIL", c.email, "")
+    if email.is_empty() { email = git_email() }
+    let host = pick("TOKSCAN_POSTHOG_HOST", c.posthog_host, "https://us.i.posthog.com")
+    Settings {
+        email,
+        allow: [std.text.lower(a) for a in allow],
+        posthog_key: pick("TOKSCAN_POSTHOG_KEY", c.posthog_key, BUILD_KEY),
+        posthog_host: host.trim_matches("/"),
+        auto_update: if std.sys.Env.var("TOKSCAN_NO_UPDATE") == .Some("1") { false } else { c.auto_update ?? true },
+    }
+}
+
+priv fn git_email() -> str needs { std.sys.Process } {
+    let (ok, out) = run_quiet(["git", "config", "--global", "user.email"])
+    if ok { out } else { "" }
+}

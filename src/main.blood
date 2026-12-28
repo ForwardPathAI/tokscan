@@ -1,0 +1,266 @@
+namespace tokscan
+
+priv fn help() -> str {
+    let lines: Vec<str> = [
+        "tokscan $VERSION - per-project AI token usage from local coding-agent logs",
+        "",
+        "Reads Claude Code, Codex and OpenCode logs on this machine (including T3 Code,",
+        "which runs those), maps each call to its git repo, and prices it at API rates.",
+        "",
+        "Usage:",
+        "  tokscan report [--days 30 | --since YYYY-MM-DD] [--until YYYY-MM-DD]",
+        "                 [--by repo,tool,model,branch,issue,day,month,env,cwd]",
+        "                 [--top 40] [--tools claude,codex,opencode] [--csv out.csv]",
+        "  tokscan preview [--fresh]   show what the next sync would send (sends nothing)",
+        "  tokscan sync [--quiet]      send completed hours to PostHog",
+        "  tokscan install             schedule sync every 15 min and run it once",
+        "  tokscan uninstall [--purge] remove the schedule (--purge: also ~/.tokscan)",
+        "  tokscan status              config, last sync, schedule log",
+        "  tokscan config [key [value]]  keys: email, allow, posthogKey, posthogHost, autoUpdate",
+        "  tokscan update              install the latest release",
+        "  tokscan version",
+        "",
+        "What sync sends: hourly totals per repo/tool/model/branch (token counts and",
+        "API-equivalent $$), tagged with your email. Never prompts, code or file paths.",
+        "Repos outside the allowlist (default github.com/forwardpathai/) are sent as",
+        "\"(other)\" with no name or branch.",
+    ]
+    std.text.join(lines, "\n")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        try { run(argv)? } catch {
+            Fail { msg } => { std.sys.Stdio.eprintln("error: $msg"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: $path: ${kind.message()}"); 1 }
+        }
+    }
+}
+
+bundle App = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+
+priv fn run(argv: Vec<str>) -> u8 needs { App } fails { Fail, std.sys.IoError } {
+    let cmd = if argv.is_empty() { "help" } else { argv[0].clone() }
+    let rest = argv.slice(std.num.min(1, argv.len()), argv.len())
+    match cmd {
+        "report" => report(rest)?
+        "preview" => preview(rest)?
+        "sync" => sync(parse_args(rest, [], ["quiet"])?.has("quiet"))?
+        "install" => install(rest)?
+        "uninstall" => uninstall(rest)?
+        "status" => status()
+        "config" => config(rest)?
+        "update" => {
+            let got = update()?
+            say(if got is .Some(v) { "updated to $v" } else { "already on latest ($VERSION)" })
+        }
+        "version" | "--version" | "-v" => say(VERSION)
+        "help" | "--help" | "-h" => say(help())
+        _ => {
+            std.sys.Stdio.eprintln("unknown command: $cmd\n")
+            say(help())
+            return 2
+        }
+    }
+    0
+}
+
+priv fn parse_tools(s: str) -> Vec<Tool> fails { Fail } {
+    let out: Vec<Tool> = []
+    for name in split_list(s) { out.push(Tool.parse(name) ?? fail Fail { msg: "unknown tool: $name" }) }
+    out
+}
+
+priv fn parse_day(s: str) -> i64 fails { Fail } { parse_iso_ms("${s}T00:00:00Z") ?? fail Fail { msg: "dates must be YYYY-MM-DD" } }
+
+priv fn parse_count(name: str, s: str) -> u64 fails { Fail } {
+    try { std.num.parse_u64(s)? } catch { _ => fail Fail { msg: "--$name must be a whole number" } }
+}
+
+priv fn report(argv: Vec<str>) needs { App } fails { Fail, std.sys.IoError } {
+    let a = parse_args(argv, ["days", "since", "until", "by", "top", "tools", "csv"], [])?
+    let since = if a.get("since") is .Some(s) { parse_day(s)? } else { now_ms() - parse_count("days", a.get("days") ?? "30")?.to_i64() * DAY_MS }
+    let until = if a.get("until") is .Some(s) { parse_day(s)? } else { std.i64.MAX }
+    let top = parse_count("top", a.get("top") ?? "40")?
+    let dims = split_list(a.get("by") ?? "repo")
+    if dims.is_empty() { fail Fail { msg: "--by needs a value (use $DIMENSIONS)" } }
+    for d in dims { if !is_dimension(d) { fail Fail { msg: "--by: unknown $d (use $DIMENSIONS)" } } }
+    let tools = parse_tools(a.get("tools") ?? "claude,codex,opencode")?
+
+    let timer = std.time.Timer.start()
+    let got = collect(since, tools, .None, "")
+    let calls: Vec<Call> = []
+    for c in move got.calls {
+        if parse_iso_ms(c.ts) is .Some(t) { if t >= since && t < until { calls.push(c) } }
+    }
+    let secs = fixed(timer.elapsed_ms().to_f64() / 1000.0, 1)
+    say("tokscan  ${prefix(iso_ms(since), 10)} -> ${a.get("until") ?? "now"}  (${commas(calls.len())} calls, ${secs}s)\n")
+    say(table(calls, dims, top))
+    if got.unpriced.len() > 0 {
+        let names = got.unpriced.items_view().to_vec()
+        names.sort()
+        std.sys.Stdio.eprintln("\nunpriced models (counted as $$0): ${std.text.join(names, ", ")}")
+    }
+    if a.get("csv") is .Some(path) {
+        std.sys.write_text(path, csv(calls))?
+        say("\nwrote ${commas(calls.len())} rows -> $path")
+    }
+}
+
+priv fn preview(argv: Vec<str>) needs { App } fails { Fail } {
+    let p = plan(parse_args(argv, [], ["fresh"])?.has("fresh"))?
+    say("Would send ${commas(p.buckets.len())} events as ${p.email}:\n")
+    if !p.buckets.is_empty() {
+        say(summarize(p.buckets))
+        let example = event_json(p.buckets[p.buckets.len() - 1], p.email)
+        say("\nExample event:\n${std.json.format_pretty(example) ?? example}")
+    }
+    say("\nNothing sent. Allowlist: ${std.text.join(settings().allow, ", ")}")
+}
+
+priv fn sync(quiet: bool) needs { App } fails { Fail, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(tokscan_dir())?
+    let lock_file = state_path("sync.lock")
+    if !take_lock(lock_file)? {
+        if !quiet { say("another sync is running") }
+        return
+    }
+    defer release_lock(lock_file)
+    let timer = std.time.Timer.start()
+    try {
+        let p = plan(false)?
+        if !p.buckets.is_empty() { send(p.buckets, p.email)? }
+        write_state(p.next)?
+        let cost = 0.0
+        for b in p.buckets { cost += b.cost }
+        let failed = if p.failed > 0 { ", ${p.failed} sources unreadable (retry next run)" } else { "" }
+        let msg = "sync ok: ${p.buckets.len()} events, $$${fixed(cost, 2)}, ${fixed(timer.elapsed_ms().to_f64() / 1000.0, 1)}s$failed"
+        log(msg)
+        if !quiet { say(msg) }
+    } catch {
+        Fail { msg } => { log("sync failed: $msg"); fail Fail { msg } }
+        std.sys.IoError { path, kind } => {
+            log("sync failed: $path: ${kind.message()}")
+            fail std.sys.IoError { path, kind }
+        }
+    }
+    maybe_update(quiet)?
+}
+
+/// At most once a day.
+priv fn maybe_update(quiet: bool) needs { App } fails { std.sys.IoError } {
+    if !settings().auto_update || ASSET.is_empty() { return }
+    let s = read_state()
+    if now_ms() - (s.last_update_check ?? 0) < DAY_MS { return }
+    s.last_update_check = .Some(now_ms())
+    write_state(s)?
+    try {
+        if update()? is .Some(v) {
+            log("updated to $v")
+            if !quiet { say("updated to $v") }
+        }
+    } catch {
+        Fail { msg } => log("update check failed: $msg")
+        std.sys.IoError { path, kind } => log("update check failed: $path: ${kind.message()}")
+    }
+}
+
+priv fn in_wsl() -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return false }
+    std.text.lower(std.sys.Fs.read_text("/proc/version") ?? "").contains("microsoft")
+}
+
+priv fn install(argv: Vec<str>) needs { App } fails { Fail, std.sys.IoError } {
+    let no_sync = parse_args(argv, [], ["no-sync"])?.has("no-sync")
+    if in_wsl() && !(std.sys.Env.var("TOKSCAN_ALLOW_WSL") == .Some("1")) {
+        fail Fail { msg: "This is WSL. Install the Windows version instead; it reads WSL logs too, and running both double counts.\nSet TOKSCAN_ALLOW_WSL=1 only if tokscan will never run on the Windows side." }
+    }
+    let s = settings()
+    if s.email.is_empty() {
+        fail Fail { msg: "No email found. Run `git config --global user.email you@forwardpath.ai` or `tokscan config email you@forwardpath.ai`, then rerun install." }
+    }
+    if s.posthog_key.is_empty() {
+        std.sys.Stdio.eprintln("warn: this build has no PostHog key; sync will fail until you set one (tokscan config posthogKey phc_...)")
+    }
+    std.sys.Fs.make_dir_all(tokscan_dir())?
+    say("email:     ${s.email}")
+    say("allowlist: ${std.text.join(s.allow, ", ")}")
+    say("schedule:  ${install_schedule()?}")
+    if !no_sync && !s.posthog_key.is_empty() {
+        say("\nFirst sync (sends all history on this machine; can take a minute)...")
+        sync(false)?
+    }
+    say("\nDone. See your own numbers any time with: tokscan report")
+}
+
+priv fn uninstall(argv: Vec<str>) needs { App } fails { Fail, std.sys.IoError } {
+    let purge = parse_args(argv, [], ["purge"])?.has("purge")
+    say(uninstall_schedule())
+    if purge && exists(tokscan_dir()) {
+        std.sys.Fs.remove_tree(tokscan_dir())?
+        say("deleted ${tokscan_dir()}")
+    }
+}
+
+priv fn status() needs { App } {
+    let s = settings()
+    let st = read_state()
+    say("tokscan $VERSION")
+    say("email:       ${if s.email.is_empty() { "(none)" } else { s.email }}")
+    say("allowlist:   ${std.text.join(s.allow, ", ")}")
+    say("posthog:     ${if s.posthog_key.is_empty() { "no key" } else { "${s.posthog_host} (key set)" }}")
+    say("last sync:   ${st.last_sync ?? "never"}")
+    say("files known: ${st.files.len()}")
+    let lines = (std.sys.Fs.read_text(state_path("sync.log")) ?? "").trim().lines()
+    if lines.is_empty() { return }
+    let from = std.u64.saturating_sub(lines.len(), 5)
+    say("\nrecent log:\n  ${std.text.join(lines.slice(from, lines.len()), "\n  ")}")
+}
+
+@derive(std.Json)
+priv struct Effective {
+    priv email: str
+    priv allow: Vec<str>
+    @std.Json(rename: "posthogKey") priv posthog_key: str
+    @std.Json(rename: "posthogHost") priv posthog_host: str
+    @std.Json(rename: "autoUpdate") priv auto_update: bool
+}
+
+@derive(std.Json)
+priv struct ConfigView { priv file: Config, priv effective: Effective }
+
+priv fn config(argv: Vec<str>) needs { App } fails { Fail, std.sys.IoError } {
+    let c = read_config()
+    if argv.is_empty() {
+        let Settings { email, allow, posthog_key, posthog_host, auto_update } = settings()
+        let effective = Effective { email, allow, posthog_key: if posthog_key.is_empty() { "" } else { "(set)" }, posthog_host, auto_update }
+        say(std.json.encode_pretty(ConfigView { file: c, effective }))
+        return
+    }
+    let key = argv[0].clone()
+    let val = std.text.join(argv.slice(1, argv.len()), " ")
+    let known: Vec<str> = ["email", "allow", "posthogKey", "posthogHost", "autoUpdate"]
+    if !known.contains(key) {
+        fail Fail { msg: "unknown key $key (use email, allow, posthogKey, posthogHost, autoUpdate)" }
+    }
+    if val.is_empty() {
+        say(match key {
+            "email" => std.json.encode(c.email)
+            "allow" => std.json.encode(c.allow)
+            "posthogKey" => std.json.encode(c.posthog_key)
+            "posthogHost" => std.json.encode(c.posthog_host)
+            _ => std.json.encode(c.auto_update)
+        })
+        return
+    }
+    match key {
+        "email" => c.email = .Some(val)
+        "allow" => c.allow = .Some(split_list(val))
+        "posthogKey" => c.posthog_key = .Some(val)
+        "posthogHost" => c.posthog_host = .Some(val)
+        _ => c.auto_update = .Some(val == "true")
+    }
+    write_config(c)?
+    say("set $key")
+}

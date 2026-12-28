@@ -28,6 +28,8 @@ Windows (PowerShell):
 irm https://github.com/ForwardPathAI/tokscan/releases/latest/download/install.ps1 | iex
 ```
 
+It needs macOS 14.4 or newer, any Linux with `curl`, or 64-bit Windows 10 or newer.
+
 The installer does four things:
 
 1. Downloads one binary to `~/.tokscan/bin` and checks its SHA-256.
@@ -92,7 +94,7 @@ tokscan uninstall [--purge]
 - **Only complete UTC hours are sent**, with a 5-minute grace period, so data lags by up to about 1h20m.
 - **No double sends.** Each log file has a watermark, so an hour is never sent twice. Event UUIDs come from the bucket key, so if a sync dies halfway, PostHog drops the repeats.
 - **Fast reruns.** Unchanged files are skipped, so a typical run takes under a second.
-- **Self-update.** Sync checks for a new release once a day. To turn this off: `tokscan config autoUpdate false` or `TOKSCAN_NO_UPDATE=1`.
+- **Self-update.** Sync checks for a new release once a day, and installs it only if its checksum matches and it runs on this machine. To turn this off: `tokscan config autoUpdate false` or `TOKSCAN_NO_UPDATE=1`.
 - **Logs** go to `~/.tokscan/sync.log`.
 
 ## PostHog queries
@@ -108,13 +110,18 @@ GROUP BY repo ORDER BY api_usd DESC
 
 ## Development
 
+tokscan is written in [Blood](https://blood-lang.org/), which is pre-alpha and changes often, so `package.blood` pins the compiler version. You also need `clang` 16 or newer and, on Linux, `lld` and `musl-dev`.
+
 ```sh
-bun install
-bun test
-bun run dev report --by repo,tool
-TOKSCAN_HOME=/tmp/ts TOKSCAN_POSTHOG_KEY=phc_x bun run dev preview
-bun run build                      # all targets into dist/
+scripts/get-blood.sh .blood && export PATH="$PWD/.blood:$PATH"
+blood pkg fetch
+blood test
+blood run -- report --by repo,tool
+TOKSCAN_HOME=/tmp/ts TOKSCAN_POSTHOG_KEY=phc_x blood run -- preview
+scripts/build.sh                   # release binaries for this OS into dist/
 ```
+
+HTTP goes through the system `curl`, because Blood's own TLS is unaudited.
 
 Environment overrides:
 
@@ -134,11 +141,12 @@ Environment overrides:
    git tag v0.1.0 && git push origin v0.1.0
    ```
 
+   Installed copies update themselves within a day, so try a pre-release first. `v0.1.0-rc.1` publishes one that nobody gets unless they set `TOKSCAN_VERSION=v0.1.0-rc.1` when they install.
+
 The `release` workflow then:
 
-1. Builds all five binaries on one Blacksmith Linux runner. Bun ad-hoc signs the Mac binaries when cross-compiling, which Apple Silicon requires.
-2. Smoke-tests the Linux build.
-3. Publishes the binaries, `install.sh`, `install.ps1` and `checksums.txt` as a GitHub release.
+1. Builds each binary on its own OS, runs the tests there, and smoke-tests the result. The Mac runner builds both Mac binaries but runs only the Apple Silicon one.
+2. Publishes the binaries, `install.sh`, `install.ps1` and `checksums.txt` as a GitHub release.
 
 CI uses Blacksmith runners, like the org's other repos, so the Blacksmith GitHub App must have access to this repo.
 

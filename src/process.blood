@@ -1,0 +1,31 @@
+namespace tokscan
+
+/// A command that captures stdout and stderr. (`std.sys.argv_command` drops stdout.)
+pub fn capture_command(argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    cmd
+}
+
+/// Run `argv`, returning whether it exited 0 and its trimmed stdout.
+pub fn run_quiet(argv: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let (ok, out, _) = run_all(argv)
+    (ok, out)
+}
+
+/// Run `argv`: whether it exited 0, trimmed stdout, trimmed stderr. A program that can't start counts as failed.
+pub fn run_all(argv: Vec<str>) -> (bool, str, str) needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run_status(capture_command(argv))?
+        (out.status is .Code(0), out.stdout.trim(), out.stderr.trim())
+    } catch { std.sys.IoError { .. } => (false, "", "") }
+}
+
+/// Run `cmd` with `input` on its stdin.
+pub fn run_with_input(cmd: std.sys.Command, input: [u8]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    // A child that exits early breaks the pipe; its exit status says why.
+    child.write_all(input) ?? ()
+    child.close_stdin()
+    std.sys.IoChild.close(move child)?
+}

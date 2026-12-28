@@ -1,0 +1,97 @@
+namespace tokscan
+
+pub struct FileInfo {
+    pub path: str
+    /// State key. Must not change when a tool moves or compresses the file (Codex: sessions/ ->
+    /// archived_sessions/, .jsonl -> .jsonl.zst), or the file's history would be sent again under
+    /// new event ids.
+    pub key: str
+    pub mtime_ms: f64
+    pub size: u64
+}
+
+/// A file found below a folder. `rel` always uses forward slashes.
+pub struct Found { pub path: str, pub rel: str, pub mtime_ms: f64, pub size: u64 }
+
+/// Files below `dir` whose name ends with one of `suffixes`. Never follows symlinks.
+pub fn list_files(dir: str, suffixes: [str]) -> Vec<Found> needs { std.sys.Fs } {
+    let sep = if dir.contains("\\") { "\\" } else { "/" }
+    let out: Vec<Found> = []
+    let todo: Vec<str> = [""]
+    while todo.try_pop() is .Some(rel_dir) {
+        let here = if rel_dir.is_empty() { dir.clone() } else { "$dir$sep${rel_dir.replace("/", sep)}" }
+        // A folder can vanish between listing and reading.
+        let entries = try { std.sys.Fs.list(here)? } catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+            if e.kind is .Dir { todo.push(move rel); continue }
+            if !(e.kind is .File) || !suffixes.any({ s => e.name.ends_with(s) }) { continue }
+            let path = "$here$sep${e.name}"
+            let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+            let ns = st.modified.ns
+            // Same arithmetic as Node's mtimeMs, so state written by the Bun versions still matches.
+            let mtime_ms = (ns / 1_000_000_000 * 1000).to_f64() + (ns % 1_000_000_000).to_f64() / 1e6
+            out.push(Found { path, rel, mtime_ms, size: st.len })
+        }
+    }
+    out
+}
+
+/// Keep one file per key, the most recently modified (e.g. mid-compression, or two dirs that alias).
+pub fn dedupe_by_key(move files: Vec<FileInfo>) -> Vec<FileInfo> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<FileInfo> = []
+    for f in move files {
+        if at.lookup(f.key) is .Some(i) {
+            if f.mtime_ms > out[i].mtime_ms { out[i] = f }
+        } else {
+            at.insert(f.key.clone(), out.len())
+            out.push(f)
+        }
+    }
+    out
+}
+
+/// Largest log we will unpack, so a bad .zst can't exhaust memory.
+const MAX_UNPACKED: u64 = 4_294_967_296
+
+/// Read a .jsonl or .jsonl.zst file. Fails on read or decompress errors so the caller can leave
+/// the file's watermark alone and retry next run.
+pub fn read_log(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail Fail { msg: kind.message() } }
+    if !path.ends_with(".zst") { return raw }
+    try { std.compress.zstd.decompress(raw, MAX_UNPACKED)? } catch { e => fail Fail { msg: "bad zstd data: $e" } }
+}
+
+/// Whether `line` contains any needle. Cheap filter before parsing.
+pub fn has_any(line: [u8], needles: [str]) -> bool {
+    for n in needles { if std.bytes.find(line, 0, line.len(), n) < line.len() { return true } }
+    false
+}
+
+/// Parse one line into `doc`, reusing its buffers. False if it isn't JSON.
+pub fn parse_line(mut doc: std.json.Doc, line: [u8]) -> bool {
+    let opts = std.json.ParseOptions { max_depth: 1000 }
+    if parses(mut doc, line, opts) { return true }
+    if std.bytes.is_valid_utf8(line) { return false }
+    // Agents sometimes cut output mid-character. Replace bad bytes, as JavaScript's decoder does.
+    let fixed_line = std.text.from_utf8_lossy(line)
+    parses(mut doc, fixed_line, opts)
+}
+
+priv fn parses(mut doc: std.json.Doc, line: [u8], opts: std.json.ParseOptions) -> bool {
+    try { doc.parse_bytes_into_with(line, opts)?; true } catch { std.json.Bad { .. } => false }
+}
+
+/// String field, or "" when missing or not a string.
+pub fn str_at(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+pub fn f64_at(n: std.json.DocNode, key: str) -> Option<f64> {
+    if n.get(key) is .Some(v) { v.as_f64() } else { .None }
+}
+
+pub fn int_at(n: std.json.DocNode, key: str) -> Option<i64> {
+    if f64_at(n, key) is .Some(x) { .Some(x.to_i64()) } else { .None }
+}

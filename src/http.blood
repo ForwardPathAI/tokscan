@@ -1,0 +1,35 @@
+/// HTTP through the system `curl` (macOS, Windows 10+ and nearly every Linux ship it, and the
+/// installers already need it). Blood's own TLS is unaudited, and self-update downloads code.
+namespace tokscan
+
+/// GET `url` into the file `path`.
+pub fn download(url: str, path: str, timeout_s: u64) needs { std.sys.Process } fails { Fail } {
+    // -q first: ignore the user's ~/.curlrc.
+    let (ok, _, err) = run_all(["curl", "-q", "-fsSL", "--proto", "=https", "--user-agent", "tokscan", "--max-time", "$timeout_s", "--output", path.clone(), url.clone()])
+    if !ok { fail Fail { msg: if err.is_empty() { "could not run curl for $url" } else { "$err: $url" } } }
+}
+
+/// GET `url` as text.
+pub fn get_text(url: str, timeout_s: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let tmp = state_path("http-${std.sys.Process.pid()}.tmp")
+    defer { std.sys.Fs.remove(tmp) ?? () }
+    download(url, tmp, timeout_s)?
+    try { std.sys.Fs.read_text(tmp)? } catch { _ => fail Fail { msg: "unreadable response: $url" } }
+}
+
+/// POST JSON. Returns the HTTP status and response body. The body goes over stdin, so the API
+/// key never shows in the process list.
+pub fn post_json(url: str, body: str, timeout_s: u64) -> (u64, str) needs { std.sys.Process } fails { Fail } {
+    let cmd = capture_command([
+        "curl", "-q", "-sS", "--proto", "=http,https", "--user-agent", "tokscan", "--max-time", "$timeout_s",
+        "--header", "content-type: application/json", "--header", "expect:",
+        "--data-binary", "@-", "--write-out", "\n%{http_code}", url.clone(),
+    ])
+    let out = try { run_with_input(cmd, body)? } catch {
+        std.sys.IoError { kind, .. } => fail Fail { msg: "could not run curl: ${kind.message()}" }
+    }
+    if !(out.status is .Code(0)) { fail Fail { msg: out.stderr.trim() } }
+    let at = std.text.rfind(out.stdout, "\n") ?? 0
+    let status = std.num.parse_u64(out.stdout[at..out.stdout.len()].trim()) ?? 0
+    (status, out.stdout[0..at].clone())
+}

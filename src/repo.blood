@@ -1,0 +1,196 @@
+namespace tokscan
+
+pub const UNATTRIBUTED: str = "(unattributed)"
+pub const SCRATCH: str = "(scratch)"
+
+/// Index just past "scheme://", or 0 if `u` has none.
+priv fn scheme_end(u: str) -> u64 {
+    let at = u.find("://") ?? 0
+    if at == 0 || !std.text.is_ascii_alpha(u.byte(0)) { return 0 }
+    for i in 1..at {
+        let b = u.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '.' && b != '-' { return 0 }
+    }
+    at + 3
+}
+
+/// git@github.com:Org/Repo.git | https://github.com/Org/Repo -> github.com/org/repo
+pub fn normalize_remote(url: str) -> str {
+    let u = url.trim()
+    let scheme = scheme_end(u)
+    u = u[scheme..u.len()].clone()
+    let slash = u.find("/") ?? u.len()
+    let user = u.find("@") ?? u.len()
+    if user > 0 && user < slash { u = u[user + 1..u.len()].clone() }
+    slash = u.find("/") ?? u.len()
+    let colon = u.find(":") ?? u.len()
+    if colon > 0 && colon < slash {
+        if scheme == 0 {
+            // scp-style host:path
+            let rest = if colon + 1 == slash { colon + 2 } else { colon + 1 }
+            u = "${u[0..colon]}/${u[rest..u.len()]}"
+        } else if slash < u.len() && slash > colon + 1 && all_digits(u[colon + 1..slash]) {
+            u = "${u[0..colon]}${u[slash..u.len()]}" // drop :port
+        }
+    }
+    if u.ends_with(".git") { u = u[0..u.len() - 4].clone() }
+    while u.ends_with("/") { u = u[0..u.len() - 1].clone() }
+    std.text.lower(u)
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// `p` with forward slashes. Same length, so offsets carry over.
+priv fn slashed(p: str) -> str { p.replace("\\", "/") }
+
+/// "/x/.t3/worktrees/<name>/..." -> name
+pub fn t3_worktree(cwd: str) -> Option<str> {
+    let p = "${slashed(cwd)}/"
+    let mark = "/.t3/worktrees/"
+    let at = p.find(mark) ?? return .None
+    let from = at + mark.len()
+    let to = p.find_from("/", from) ?? from
+    if to == from { return .None }
+    .Some(p[from..to].clone())
+}
+
+/// The repo folder that holds a `.claude/worktrees/` checkout, or `cwd` itself.
+priv fn outside_claude_worktree(cwd: str) -> str {
+    let p = slashed(cwd)
+    let at = p.find("/.claude/worktrees/") ?? return cwd.clone()
+    cwd[0..at].clone()
+}
+
+priv fn is_sep(b: u8, win: bool) -> bool { b == '/' || (win && b == '\\') }
+
+/// Parent folder. A root is its own parent. `win` also splits on backslashes.
+pub fn dir_name(p: str, win: bool) -> str {
+    let end = p.len()
+    let i = end
+    while i > 0 && is_sep(p.byte(i - 1), win) { i -= 1 }
+    while i > 0 && !is_sep(p.byte(i - 1), win) { i -= 1 }
+    if i == 0 && end > 0 && is_sep(p.byte(0), win) { return p[0..1].clone() }
+    if i == 0 { return if win && end >= 2 && p.byte(1) == ':' { p.clone() } else { "." } }
+    let keep = i
+    while i > 0 && is_sep(p.byte(i - 1), win) { i -= 1 }
+    if i == 0 || (win && i == 2 && p.byte(1) == ':') { return p[0..keep].clone() }
+    p[0..i].clone()
+}
+
+priv fn base_name(p: str) -> str {
+    let q = slashed(p)
+    while q.len() > 1 && q.ends_with("/") { q = q[0..q.len() - 1].clone() }
+    let at = std.text.rfind(q, "/") ?? return q
+    q[at + 1..q.len()].clone()
+}
+
+/// Maps a session's working folder to a normalized git remote.
+/// Fallbacks, in order: the remote Codex recorded for that folder, `git remote` on the nearest
+/// existing parent, the T3 worktree name matched to a known repo, then `gone:<folder>` for repos
+/// deleted since.
+pub struct RepoResolver {
+    priv roots: Vec<Root>
+    priv cache: Map<str, str>
+    /// Ordered: the first repo with a given name wins.
+    priv hints: std.OrderedMap<str, str>
+    priv by_name: Map<str, str>
+    /// `git_remote` by folder: many deleted worktrees share one existing parent.
+    priv remotes: Map<str, str>
+}
+
+pub fn RepoResolver.new(move roots: Vec<Root>, hints: [Hint]) -> RepoResolver {
+    let r = RepoResolver { roots, cache: Map.new(), hints: std.OrderedMap.new(), by_name: Map.new(), remotes: Map.new() }
+    for h in hints { r.hints.insert(h.cwd.clone(), normalize_remote(h.url)) }
+    for repo in r.hints.values() { r.remember(repo) }
+    r
+}
+
+priv fn RepoResolver.remember(mut r: RepoResolver, repo: str) {
+    if repo.is_empty() || repo.contains(":") || repo.starts_with("(") { return }
+    let name = base_name(repo)
+    if !r.by_name.contains(name) { r.by_name.insert(name, repo.clone()) }
+}
+
+pub fn RepoResolver.resolve(mut r: RepoResolver, env: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if cwd.is_empty() { return UNATTRIBUTED.clone() }
+    let ck = "$env|$cwd"
+    if r.cache.lookup(ck) is .Some(hit) { return hit }
+    let repo = r.find(env, cwd)
+    r.remember(repo)
+    r.cache.insert(ck, repo.clone())
+    repo
+}
+
+priv fn RepoResolver.find(mut r: RepoResolver, env: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let root = Root { env: "native", home: "" }
+    for x in r.roots { if x.env == env { root = Root { env: x.env.clone(), home: x.home.clone(), distro: x.distro.clone() } } }
+    let win = env == "native" && is_windows()
+
+    let repo = r.hints.get_cloned(cwd) ?? ""
+    if repo.is_empty() {
+        let probe = outside_claude_worktree(cwd)
+        while !exists(host_path(root, probe)) && dir_name(probe, win) != probe { probe = dir_name(probe, win) }
+        let top = dir_name(probe, win) == probe
+        let posix_home = probe.starts_with("/home/") && probe.len() > 6 && !probe[6..probe.len()].contains("/")
+        if probe != root.home && !top && !posix_home {
+            let id = "$env|$probe"
+            if !r.remotes.contains(id) { r.remotes.insert(id.clone(), git_remote(root, probe)) }
+            repo = r.remotes.lookup(id) ?? ""
+        }
+    }
+    if repo.is_empty() || repo.starts_with("local:") {
+        if t3_worktree(cwd) is .Some(name) {
+            repo = r.by_name.lookup(std.text.lower(name)) ?? (if repo.is_empty() { "t3:$name" } else { repo })
+        }
+    }
+    if repo.is_empty() && "${slashed(cwd)}/".contains("/.t3/scratch/") { repo = SCRATCH.clone() }
+    if repo.is_empty() {
+        // Folder deleted since the session ran: name it after the topmost missing folder.
+        let q = outside_claude_worktree(cwd)
+        if !exists(host_path(root, q)) {
+            while !exists(host_path(root, dir_name(q, win))) && dir_name(q, win) != q { q = dir_name(q, win) }
+            let name = base_name(q)
+            repo = r.by_name.lookup(std.text.lower(name)) ?? "gone:$name"
+        }
+    }
+    if repo.is_empty() { UNATTRIBUTED.clone() } else { repo }
+}
+
+priv fn git_remote(root: Root, dir: str) -> str needs { std.sys.Process } {
+    let git: Vec<str> = if root.env == "native" { ["git"] } else { ["wsl.exe", "-d", root.distro.clone(), "git"] }
+    let origin = git.clone()
+    for a in ["-C", dir.clone(), "remote", "get-url", "origin"] { origin.push(a.clone()) }
+    let (ok, url) = run_quiet(origin)
+    if ok && !url.is_empty() { return normalize_remote(url) }
+    let top = git.clone()
+    for a in ["-C", dir.clone(), "rev-parse", "--show-toplevel"] { top.push(a.clone()) }
+    let (found, path) = run_quiet(top)
+    if found && !path.is_empty() { "local:${base_name(path)}" } else { "" }
+}
+
+/// Branch words that look like issue IDs but aren't ("setup-1", "review-2").
+const NOT_ISSUE: str = " ISSUE SETUP REVIEW FIX FEAT FEATURE BUG CHORE HOTFIX RELEASE TEST TASK STEP PHASE PART SPRINT DEMO POC SPIKE WIP AGENT PR V "
+
+/// Linear-style issue id from a branch name, e.g. "mack/pod-1860-fix-auth" -> "POD-1860".
+pub fn issue_from_branch(branch: str) -> str {
+    let n = branch.len()
+    let i: u64 = 0
+    while i < n {
+        // A word starts here if the byte before it isn't a letter.
+        if !std.text.is_ascii_alpha(branch.byte(i)) || (i > 0 && std.text.is_ascii_alpha(branch.byte(i - 1))) { i += 1; continue }
+        let start = i
+        while i < n && std.text.is_ascii_alpha(branch.byte(i)) { i += 1 }
+        let word = std.text.ascii_upper_str(branch[start..i].clone())
+        if word.len() < 2 || word.len() > 6 || i >= n || branch.byte(i) != '-' { continue }
+        let digits = i + 1
+        let end = digits
+        while end < n && std.text.is_ascii_digit(branch.byte(end)) { end += 1 }
+        if end == digits { continue }
+        if !NOT_ISSUE.contains(" $word ") { return "$word-${branch[digits..end]}" }
+        i = end
+    }
+    ""
+}

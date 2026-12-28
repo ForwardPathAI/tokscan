@@ -1,0 +1,8 @@
+/// Values scripts/build.sh replaces in its own copy of the source. These are the dev defaults.
+namespace tokscan
+
+pub const VERSION: str = "0.0.0-dev"
+/// PostHog project API key. It can only send events, so release builds embed it.
+pub const BUILD_KEY: str = ""
+/// Release asset for this build, e.g. "tokscan-darwin-arm64". Empty in dev builds.
+pub const ASSET: str = ""

@@ -1,0 +1,91 @@
+namespace tokscan
+
+/// Rowids per query. bsqlite caps one result at 128 MB.
+const ROWS_PER_QUERY: u64 = 500
+
+pub fn text_cell(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rows.cell(row, col) else { return "" }
+    v.as_str() ?? ""
+}
+
+/// OpenCode keeps messages in SQLite (the db can be many GB, mostly its event log, so open it in
+/// place, read-only, and touch only `message`). Each assistant message carries tokens and its own
+/// cost estimate. `since_ms` filters on completion time. Fails if the db can't be read, so the
+/// caller keeps its watermark and retries next run.
+pub fn read_opencode(path: str, key: str, env: str, since_ms: i64) -> Vec<Call> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    // One snapshot for every query below.
+    let _ = db.exec("begin")?
+    // A message completes after it is created; look back a day to catch long ones.
+    let from: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(from_ms(since_ms))]
+    let found = db.query_params("select rowid from message where time_created >= ? order by rowid", from.view_of())?
+    let ids: Vec<i64> = []
+    for i in 0..found.len() {
+        if found.cell(i, 0) is .Some(v) { if v.as_i64() is .Some(id) { ids.push(id) } }
+    }
+    let calls: Vec<Call> = []
+    let doc = std.json.Doc.new()
+    let none = std.json.Doc.new() // stands in for missing objects
+    // Index ranges still to read, last one first.
+    let todo: Vec<(u64, u64)> = []
+    let hi = ids.len()
+    while hi > 0 {
+        let lo = std.u64.saturating_sub(hi, ROWS_PER_QUERY)
+        todo.push((lo, hi))
+        hi = lo
+    }
+    while todo.try_pop() is .Some(range) {
+        let (lo, hi) = range
+        let bounds: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(from_ms(since_ms)), bsqlite.OwnedVal.Int(ids[lo]), bsqlite.OwnedVal.Int(ids[hi - 1])]
+        let got = try db.query_params("select session_id, data from message where time_created >= ? and rowid between ? and ? and data like '%\"tokens\"%' order by rowid", bounds.view_of())
+        match move got {
+            .Ok(rows) => {
+                for i in 0..rows.len() { add_message(mut calls, mut doc, none, text_cell(rows, i, 0), text_cell(rows, i, 1), key, env, since_ms) }
+            }
+            // A row over 64 MB fails its whole query. Halve the range until that row is alone, then
+            // skip it: only user messages with huge diffs get that big, and they carry no tokens.
+            .Err(.ResourceLimit) => {
+                if hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2
+                    todo.push((mid, hi))
+                    todo.push((lo, mid))
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+    let _ = db.exec("commit")?
+    calls
+}
+
+priv fn from_ms(since_ms: i64) -> i64 { std.num.max(0, since_ms - DAY_MS) }
+
+priv fn add_message(mut calls: Vec<Call>, mut doc: std.json.Doc, none: std.json.Doc, session: str, data: str, key: str, env: str, since_ms: i64) {
+    if !parse_line(mut doc, data) { return }
+    let d = doc.root()
+    if str_at(d, "role") != "assistant" { return }
+    let completed = int_at((d.get("time") ?? none.root()), "completed") ?? 0
+    if completed == 0 || completed < since_ms { return }
+    let tk = d.get("tokens") ?? none.root()
+    let cache = tk.get("cache") ?? none.root()
+    let path = d.get("path") ?? none.root()
+    let cwd = str_at(path, "root")
+    if cwd.is_empty() { cwd = str_at(path, "cwd") }
+    let cost = f64_at(d, "cost") ?? 0.0
+    calls.push(Call {
+        ts: iso_ms(completed),
+        tool: .Opencode,
+        source: "$key#$session",
+        env: env.clone(),
+        session: session.clone(),
+        model: str_at(d, "modelID"),
+        cwd,
+        input: int_at(tk, "input") ?? 0,
+        cache_read: int_at(cache, "read") ?? 0,
+        cache_write_5m: int_at(cache, "write") ?? 0,
+        output: (int_at(tk, "output") ?? 0) + (int_at(tk, "reasoning") ?? 0),
+        cost: if cost > 0.0 { Option.Some(cost) } else { .None },
+    })
+}

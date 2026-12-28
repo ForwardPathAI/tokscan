@@ -1,0 +1,136 @@
+namespace tokscan
+
+pub const DIMENSIONS: str = "repo, tool, model, branch, issue, day, month, env, cwd"
+
+pub fn is_dimension(d: str) -> bool { DIMENSIONS.split(", ").contains(d) }
+
+priv fn dash(s: str) -> str { if s.is_empty() { "-" } else { s.clone() } }
+
+priv fn key_of(c: Call, dim: str) -> str {
+    match dim {
+        "repo" => dash(c.repo)
+        "tool" => c.tool.name()
+        "model" => dash(c.model)
+        "branch" => dash(c.branch)
+        "issue" => dash(issue_from_branch(c.branch))
+        "day" => prefix(c.ts, 10)
+        "month" => prefix(c.ts, 7)
+        "env" => dash(c.env)
+        _ => dash(c.cwd)
+    }
+}
+
+pub fn fmt_tok(n: i64) -> str {
+    let x = n.to_f64()
+    if x >= 1e9 { return "${fixed(x / 1e9, 1)}B" }
+    if x >= 1e6 { return "${fixed(x / 1e6, 1)}M" }
+    if x >= 1e3 { return "${fixed(x / 1e3, 1)}K" }
+    "$n"
+}
+
+pub fn money(x: f64) -> str {
+    let s = fixed(x, 2)
+    "${group_digits(s[0..s.len() - 3])}${s[s.len() - 3..s.len()]}"
+}
+
+/// Highest cost first.
+priv fn by_cost(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+priv struct Agg {
+    priv key: Vec<str>
+    priv input: i64 = 0
+    priv output: i64 = 0
+    priv cache_read: i64 = 0
+    priv cache_write: i64 = 0
+    priv cost: f64 = 0.0
+    priv calls: u64 = 0
+    priv sessions: std.Set<str> = std.Set.new()
+}
+
+priv fn Agg.add(mut a: Agg, c: Call) {
+    a.input += c.input
+    a.output += c.output
+    a.cache_read += c.cache_read
+    a.cache_write += c.cache_write_5m + c.cache_write_1h
+    a.cost += c.cost ?? 0.0
+    a.calls += 1
+    let _ = a.sessions.insert(c.session.clone())
+}
+
+priv fn Agg.row(a: Agg, share: str) -> Vec<str> {
+    let r = a.key.clone()
+    for cell in ["${a.sessions.len()}", "${a.calls}", fmt_tok(a.input), fmt_tok(a.output), fmt_tok(a.cache_read), fmt_tok(a.cache_write), money(a.cost), share.clone()] {
+        r.push(cell.clone())
+    }
+    r
+}
+
+pub fn table(calls: [Call], dims: Vec<str>, top: u64) -> str {
+    let at: Map<str, u64> = Map.new()
+    let aggs: Vec<Agg> = []
+    let foot_key = ["" for _ in dims]
+    foot_key[0] = "TOTAL"
+    let total = Agg { key: foot_key }
+    for c in calls {
+        let key = [key_of(c, d) for d in dims]
+        let id = std.text.join(key, "\0")
+        let i = at.lookup(id) ?? aggs.len()
+        if i == aggs.len() { aggs.push(Agg { key }); at.insert(id, i) }
+        aggs[i].add(c)
+        total.add(c)
+    }
+    aggs.sort_by({ (a: Agg, b: Agg) -> Ordering => by_cost(a.cost, b.cost) })
+    let whole = if total.cost == 0.0 { 1.0 } else { total.cost }
+
+    let header = dims.clone()
+    for h in ["sessions", "calls", "input", "output", "cache_rd", "cache_wr", "api_$$", "share"] { header.push(h.clone()) }
+    let rows: Vec<Vec<str>> = [header]
+    for i in 0..std.num.min(top, aggs.len()) { rows.push(aggs[i].row("${fixed(aggs[i].cost / whole * 100.0, 1)}%")) }
+    rows.push(total.row("100%"))
+
+    let widths = [0u64 for _ in rows[0]]
+    for r in rows { for i in 0..r.len() { widths[i] = std.num.max(widths[i], std.text.char_count(r[i])) } }
+    let lines: Vec<str> = []
+    for n in 0..rows.len() {
+        if n + 1 == rows.len() { lines.push(std.text.join(["-".repeat(w) for w in widths], "  ")) }
+        let cells: Vec<str> = []
+        for i in 0..rows[n].len() { cells.push(if i < dims.len() { pad_end(rows[n][i], widths[i]) } else { pad_start(rows[n][i], widths[i]) }) }
+        lines.push(std.text.join(cells, "  "))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn csv_cell(s: str) -> str {
+    if s.contains("\"") || s.contains(",") || s.contains("\n") { "\"${s.replace("\"", "\"\"")}\"" } else { s.clone() }
+}
+
+pub fn csv(calls: [Call]) -> str {
+    let out = "ts,tool,env,session,model,repo,branch,cwd,input,cacheRead,cacheWrite5m,cacheWrite1h,output,cost\n"
+    for c in calls {
+        let cost = if c.cost is .Some(x) { std.json.encode(x) } else { "" }
+        out.push("${csv_cell(c.ts)},${c.tool.name()},${csv_cell(c.env)},${csv_cell(c.session)},${csv_cell(c.model)},${csv_cell(c.repo)},${csv_cell(c.branch)},${csv_cell(c.cwd)},")
+        out.push("${c.input},${c.cache_read},${c.cache_write_5m},${c.cache_write_1h},${c.output},$cost\n")
+    }
+    out
+}
+
+/// Per-repo totals for `tokscan preview`.
+pub fn summarize(buckets: [Bucket]) -> str {
+    let at: Map<str, u64> = Map.new()
+    let sums: Vec<(str, u64, i64, f64)> = []
+    for b in buckets {
+        let i = at.lookup(b.repo) ?? sums.len()
+        if i == sums.len() { sums.push((b.repo.clone(), 0, 0, 0.0)); at.insert(b.repo.clone(), i) }
+        sums[i].1 += 1
+        sums[i].2 += b.tokens()
+        sums[i].3 += b.cost
+    }
+    sums.sort_by({ (a: (str, u64, i64, f64), b: (str, u64, i64, f64)) -> Ordering => by_cost(a.3, b.3) })
+    let w: u64 = 4
+    for s in sums { w = std.num.max(w, std.text.char_count(s.0)) }
+    let out = "${pad_end("repo", w)}   events    tokens       api_$$"
+    for s in sums {
+        out.push("\n${pad_end(s.0, w)}  ${pad_start("${s.1}", 7)}  ${pad_start(fmt_tok(s.2), 8)}  ${pad_start(fixed(s.3, 2), 10)}")
+    }
+    out
+}

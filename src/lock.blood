@@ -1,0 +1,37 @@
+/// One sync at a time. The lock file holds our pid; a lock whose pid is dead is stale.
+namespace tokscan
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code == std.os.EPERM }
+}
+
+priv fn holder(path: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    std.num.parse_u64(text.trim()) ?? 0
+}
+
+pub fn take_lock(path: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for _ in 0..2 {
+        try {
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "${std.sys.Process.pid()}")?
+            return true
+        } catch {
+            e => if e.kind != .Exists { fail e }
+        }
+        let pid = holder(path)
+        if pid > 0 && alive(pid) { return false }
+        // Fresh empty lock: another process is between open and write.
+        if pid == 0 {
+            let age = try { now_ms() - std.sys.Fs.stat(path)?.modified.ns / 1_000_000 } catch { std.sys.IoError { .. } => 0 }
+            if age < 60_000 { return false }
+        }
+        std.sys.Fs.remove(path) ?? ()
+    }
+    false
+}
+
+pub fn release_lock(path: str) needs { std.sys.Fs, std.sys.Process } {
+    if holder(path) == std.sys.Process.pid().to_u64() { std.sys.Fs.remove(path) ?? () }
+}

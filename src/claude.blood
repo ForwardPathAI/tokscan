@@ -1,0 +1,53 @@
+namespace tokscan
+
+/// Claude Code writes one JSONL line per content block, each repeating the message id and usage.
+/// Keep one row per (message id, request id), taking the line with the most output tokens
+/// (earlier lines can hold partial counts).
+pub fn parse_claude(data: [u8], key: str, env: str) -> Vec<Call> {
+    let calls: Vec<Call> = []
+    let at_id: Map<str, u64> = Map.new()
+    let doc = std.json.Doc.new()
+    let none = std.json.Doc.new() // stands in for missing objects
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line = data[start..end]
+        if !has_any(line, ["\"usage\""]) || !parse_line(mut doc, line) { continue }
+        let d = doc.root()
+        if str_at(d, "type") != "assistant" { continue }
+        let msg = d.get("message") ?? none.root()
+        let u = msg.get("usage") ?? none.root()
+        let model = str_at(msg, "model")
+        if !u.is_object() || model == "<synthetic>" { continue }
+        let cc = u.get("cache_creation") ?? none.root()
+        let w5m = int_at(cc, "ephemeral_5m_input_tokens")
+        let w1h = int_at(cc, "ephemeral_1h_input_tokens")
+        if w5m is .None && w1h is .None { w5m = int_at(u, "cache_creation_input_tokens") }
+        let call = Call {
+            ts: str_at(d, "timestamp"),
+            tool: .Claude,
+            source: key.clone(),
+            env: env.clone(),
+            session: str_at(d, "sessionId"),
+            model,
+            cwd: str_at(d, "cwd"),
+            branch: str_at(d, "gitBranch"),
+            input: int_at(u, "input_tokens") ?? 0,
+            cache_read: int_at(u, "cache_read_input_tokens") ?? 0,
+            cache_write_5m: w5m ?? 0,
+            cache_write_1h: w1h ?? 0,
+            output: int_at(u, "output_tokens") ?? 0,
+        }
+        let request = str_at(d, "requestId")
+        if request.is_empty() { request = str_at(d, "uuid") }
+        let id = "${str_at(msg, "id")}|$request"
+        if at_id.lookup(id) is .Some(i) {
+            if call.output > calls[i].output { calls[i] = call }
+        } else {
+            at_id.insert(id, calls.len())
+            calls.push(call)
+        }
+    }
+    calls
+}

@@ -14,7 +14,7 @@ $root = if ($env:TOKSCAN_HOME) { $env:TOKSCAN_HOME } else { Join-Path $env:USERP
 $dir = Join-Path $root 'bin'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $exe = Join-Path $dir 'tokscan.exe'
-$tmp = "$exe.download"
+$tmp = Join-Path $dir 'tokscan.download.exe'
 
 Write-Host "Downloading $asset..."
 Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $tmp
@@ -25,6 +25,8 @@ if (-not $line) { Remove-Item $tmp -Force; throw "no checksum for $asset" }
 $want = ($line -split '\s+')[0].ToLower()
 $got = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash.ToLower()
 if ($want -ne $got) { Remove-Item $tmp -Force; throw "checksum mismatch for $asset" }
+& $tmp version | Out-Null
+if ($LASTEXITCODE -ne 0) { Remove-Item $tmp -Force; throw "$asset does not run on this machine" }
 
 # A scheduled sync may be running the old exe: Windows lets us rename it, not overwrite it.
 if (Test-Path $exe) {

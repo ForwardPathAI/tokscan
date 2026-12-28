@@ -1,0 +1,122 @@
+namespace tokscan
+
+/// A working folder and the git remote URL Codex recorded for it.
+pub struct Hint { pub cwd: str, pub url: str }
+
+pub struct CodexParse { pub calls: Vec<Call>, pub hints: Vec<Hint> }
+
+@derive(Copy, Eq)
+priv struct Totals { priv input: i64, priv cached: i64, priv cache_write: i64, priv output: i64 }
+
+/// `b` if set, else `a`.
+priv fn or_keep(b: str, a: str) -> str { if b.is_empty() { a.clone() } else { b.clone() } }
+
+/// Codex logs cumulative totals per session file. Diff consecutive snapshots into per-call rows.
+/// OpenAI's input_tokens includes cached tokens.
+pub fn parse_codex(data: [u8], key: str, env: str) -> CodexParse {
+    let calls: Vec<Call> = []
+    let hints: Vec<Hint> = []
+    let cwd = ""
+    let branch = ""
+    let session = ""
+    let model = ""
+    let prev: Option<Totals> = .None
+    let doc = std.json.Doc.new()
+    let none = std.json.Doc.new() // stands in for missing objects
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line = data[start..end]
+        if !has_any(line, ["\"session_meta\"", "\"turn_context\"", "\"token_count\""]) || !parse_line(mut doc, line) { continue }
+        let d = doc.root()
+        let kind = str_at(d, "type")
+        let p = d.get("payload") ?? none.root()
+        if kind == "session_meta" {
+            session = or_keep(str_at(p, "id"), session)
+            cwd = or_keep(str_at(p, "cwd"), cwd)
+            let git = p.get("git") ?? none.root()
+            branch = or_keep(str_at(git, "branch"), branch)
+            let url = str_at(git, "repository_url")
+            if !cwd.is_empty() && !url.is_empty() { hints.push(Hint { cwd: cwd.clone(), url }) }
+        } else if kind == "turn_context" {
+            model = or_keep(str_at(p, "model"), model)
+            cwd = or_keep(str_at(p, "cwd"), cwd)
+        } else if kind == "event_msg" && str_at(p, "type") == "token_count" {
+            let info = p.get("info") ?? none.root()
+            if !info.is_object() { continue }
+            let t = info.get("total_token_usage") ?? none.root()
+            let cur = Totals {
+                input: int_at(t, "input_tokens") ?? 0,
+                cached: int_at(t, "cached_input_tokens") ?? 0,
+                cache_write: int_at(t, "cache_write_input_tokens") ?? 0,
+                output: int_at(t, "output_tokens") ?? 0,
+            }
+            let delta = cur
+            if prev is .Some(was) {
+                if cur == was { continue } // repeated snapshot
+                let reset = cur.input < was.input || cur.cached < was.cached || cur.cache_write < was.cache_write || cur.output < was.output
+                if !reset {
+                    delta = Totals {
+                        input: cur.input - was.input,
+                        cached: cur.cached - was.cached,
+                        cache_write: cur.cache_write - was.cache_write,
+                        output: cur.output - was.output,
+                    }
+                }
+            }
+            prev = .Some(cur)
+            calls.push(Call {
+                ts: str_at(d, "timestamp"),
+                tool: .Codex,
+                source: key.clone(),
+                env: env.clone(),
+                session: session.clone(),
+                model: model.clone(),
+                cwd: cwd.clone(),
+                branch: branch.clone(),
+                input: std.num.max(delta.input - delta.cached - delta.cache_write, 0),
+                cache_read: delta.cached,
+                cache_write_5m: delta.cache_write,
+                output: delta.output,
+            })
+        }
+    }
+    CodexParse { calls, hints }
+}
+
+/// The number in "state_<n>.sqlite".
+priv fn state_db_number(name: str) -> Option<u64> {
+    if !name.starts_with("state_") || !name.ends_with(".sqlite") || name.len() <= 13 { return .None }
+    try { Option.Some(std.num.parse_u64(name[6..name.len() - 7].clone())?) } catch { _ => .None }
+}
+
+/// Codex's thread index keeps each thread's git origin even after its worktree is deleted.
+/// Best effort: a changed schema or a locked db gives no hints.
+pub fn codex_thread_hints(home: str) -> Vec<Hint> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(home)? } catch { std.sys.IoError { .. } => return [] }
+    let best: Option<u64> = .None
+    let name = ""
+    for e in entries {
+        if state_db_number(e.name) is .Some(n) {
+            if n >= (best ?? 0) { best = .Some(n); name = e.name.clone() }
+        }
+    }
+    if best is .None { return [] }
+    let sep = if home.contains("\\") { "\\" } else { "/" }
+    try { read_thread_hints("$home$sep$name")? } catch { _ => [] }
+}
+
+priv fn read_thread_hints(path: str) -> Vec<Hint> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(2))
+    let rows = db.query("select cwd, git_origin_url from threads where git_origin_url is not null and git_origin_url != ''")?
+    let out: Vec<Hint> = []
+    let seen: std.Set<str> = std.Set.new()
+    for i in 0..rows.len() {
+        let cwd = text_cell(rows, i, 0)
+        if seen.insert(cwd.clone()) { out.push(Hint { cwd, url: text_cell(rows, i, 1) }) }
+    }
+    out
+}

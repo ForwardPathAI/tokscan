@@ -1,0 +1,133 @@
+namespace tokscan
+
+const PRICES_URL: str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+
+/// The LiteLLM price list, or an empty one if it can't be fetched and none is cached.
+pub fn load_prices() -> std.json.Doc needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(tokscan_dir()) ?? ()
+    let file = state_path("prices.json")
+    let age_ms = try { Option.Some(now_ms() - std.sys.Fs.stat(file)?.modified.ns / 1_000_000) } catch { std.sys.IoError { .. } => .None }
+    if (age_ms ?? std.i64.MAX) > DAY_MS {
+        // Download beside the cached list, so a failure never damages it.
+        let tmp = "$file.${std.sys.Process.pid()}.tmp"
+        try {
+            download(PRICES_URL, tmp, 20)?
+            std.sys.Fs.rename(tmp, file)?
+        } catch {
+            Fail { msg } => {
+                std.sys.Fs.remove(tmp) ?? ()
+                if age_ms is .None { std.sys.Stdio.eprintln("warn: no price list ($msg); costs left blank") }
+            }
+            std.sys.IoError { .. } => std.sys.Fs.remove(tmp) ?? ()
+        }
+    }
+    let doc = std.json.Doc.new()
+    let text = std.sys.Fs.read(file) ?? []
+    if !parse_line(mut doc, text) { let _ = parse_line(mut doc, "{}") }
+    doc
+}
+
+priv fn alias(model: str) -> str {
+    match model {
+        "opus" => "claude-opus-5-5"
+        "sonnet" => "claude-sonnet-5-5"
+        "haiku" => "claude-haiku-5-5"
+        _ => model.clone()
+    }
+}
+
+/// "claude-x-20260101" -> "claude-x"
+priv fn strip_date(s: str) -> str {
+    let n = s.len()
+    if n < 9 || s.byte(n - 9) != '-' { return s.clone() }
+    for i in n - 8..n { if !std.text.is_ascii_digit(s.byte(i)) { return s.clone() } }
+    s[0..n - 9].clone()
+}
+
+/// "claude-x[1m]" -> "claude-x"
+priv fn strip_brackets(s: str) -> str {
+    if !s.ends_with("]") { return s.clone() }
+    let at = s.find("[") ?? s.len()
+    s[0..at].clone()
+}
+
+/// USD per token.
+priv struct Rates { priv input: f64, priv output: f64, priv cache_read: f64, priv cache_write: f64 }
+
+pub struct Price {
+    priv base: Rates
+    /// Long-context rates by prompt size in thousands of tokens ("..._above_272k_tokens").
+    priv tiers: Vec<(i64, Rates)>
+    /// One-hour cache writes cost the same at every size.
+    priv cache_write_1h: Option<f64>
+}
+
+pub fn find_price(prices: std.json.Doc, model: str) -> Option<Price> {
+    if model.is_empty() { return .None }
+    let root = prices.root()
+    let m = alias(model)
+    let base = m[(std.text.rfind(m, "/") ?? std.u64.MAX).wrapping_add(1)..m.len()].clone()
+    if base.starts_with("~") { base = base[1..base.len()].clone() }
+    if base.starts_with("claude-") { base = base.replace(".", "-") } // opencode: claude-sonnet-5.5
+    for c in [m.clone(), base.clone(), strip_date(base), strip_brackets(base)] {
+        if root.get(c) is .Some(p) { if read_price(p) is .Some(found) { return .Some(found) } }
+    }
+    let suffix = "/$base"
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_str().ends_with(suffix) { if read_price(f.value) is .Some(found) { return .Some(found) } }
+    }
+    .None
+}
+
+priv fn read_price(p: std.json.DocNode) -> Option<Price> {
+    if f64_at(p, "input_cost_per_token") is .None { return .None }
+    let tiers: Vec<(i64, Rates)> = []
+    let it = p.fields()
+    while it.next(p) is .Some(f) {
+        if tier_of(f.key_str()) is .Some(k) { tiers.push((k, read_rates(p, "_above_${k}k_tokens"))) }
+    }
+    .Some(Price { base: read_rates(p, ""), tiers, cache_write_1h: f64_at(p, "cache_creation_input_token_cost_above_1hr") })
+}
+
+/// Rates whose names end in `suffix`, each falling back to its plain name.
+priv fn read_rates(p: std.json.DocNode, suffix: str) -> Rates {
+    let input = rate(p, "input_cost_per_token", suffix) ?? 0.0
+    Rates {
+        input,
+        output: rate(p, "output_cost_per_token", suffix) ?? 0.0,
+        cache_read: rate(p, "cache_read_input_token_cost", suffix) ?? input * 0.1,
+        cache_write: rate(p, "cache_creation_input_token_cost", suffix) ?? input * 1.25,
+    }
+}
+
+priv fn rate(p: std.json.DocNode, name: str, suffix: str) -> Option<f64> {
+    if f64_at(p, "$name$suffix") is .Some(x) { return .Some(x) }
+    f64_at(p, name)
+}
+
+/// The N in "input_cost_per_token_above_<N>k_tokens".
+priv fn tier_of(key: str) -> Option<i64> {
+    let head = "input_cost_per_token_above_"
+    let tail = "k_tokens"
+    if !key.starts_with(head) || !key.ends_with(tail) || key.len() <= head.len() + tail.len() { return .None }
+    try { Option.Some(std.num.parse_i64(key[head.len()..key.len() - tail.len()].clone())?) } catch { _ => .None }
+}
+
+priv fn Rates.total(r: Rates, c: Call, cache_write_1h: Option<f64>) -> f64 {
+    c.input.to_f64() * r.input + c.output.to_f64() * r.output + c.cache_read.to_f64() * r.cache_read + c.cache_write_5m.to_f64() * r.cache_write + c.cache_write_1h.to_f64() * (cache_write_1h ?? r.input * 2.0)
+}
+
+/// Price one call at API list rates. A call that already carries a cost keeps it.
+pub fn price_call(c: Call, p: Price) -> f64 {
+    if c.cost is .Some(x) { return x }
+    // Use the highest tier this prompt crosses.
+    let prompt = c.input + c.cache_read + c.cache_write_5m + c.cache_write_1h
+    let tier: i64 = 0
+    let at = p.tiers.len()
+    for i in 0..p.tiers.len() {
+        let k = p.tiers[i].0
+        if prompt > k * 1000 && k > tier { tier = k; at = i }
+    }
+    if at < p.tiers.len() { p.tiers[at].1.total(c, p.cache_write_1h) } else { p.base.total(c, p.cache_write_1h) }
+}

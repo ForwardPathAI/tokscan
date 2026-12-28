@@ -1,0 +1,9 @@
+/// tokscan: per-project AI token usage from local coding-agent logs.
+Package {
+    name: "tokscan"
+    src: "src"
+    entry: "tokscan.main"
+    toolchain: "0.0.25"
+    // HTTP goes through the system `curl` (src/http.blood), not Blood's unaudited TLS.
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}

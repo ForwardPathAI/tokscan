@@ -1,0 +1,266 @@
+/// Sync sends hourly rollups, not raw calls: one event per (source file, model, repo, branch, UTC
+/// hour). That keeps PostHog volume to a few hundred events per engineer per day.
+///
+/// Only complete hours are sent. Each source keeps a watermark (`done_hour`), so a later sync never
+/// resends an hour. Event UUIDs are derived from the bucket key, so a crash between send and state
+/// write is harmless: PostHog drops the duplicates.
+///
+/// The state file and the UUID recipe are shared with the Bun versions (v0.1.x). Changing either
+/// makes upgraded installs send their history twice.
+namespace tokscan
+
+pub const OTHER: str = "(other)"
+const GRACE_MS: i64 = 300_000
+const BATCH: u64 = 500
+
+@derive(std.Json)
+pub struct FileState {
+    @std.Json(rename: "mtimeMs") pub mtime_ms: f64
+    pub size: u64
+    /// "YYYY-MM-DDTHH", all hours <= this are sent.
+    @std.Json(rename: "doneHour") pub done_hour: str
+    /// Has data in an hour not yet complete.
+    pub pending: bool
+}
+
+@derive(std.Json)
+pub struct DbState { @std.Json(rename: "doneHour") pub done_hour: str }
+
+@derive(std.Json)
+pub struct State {
+    pub version: u64 = 1
+    pub files: Map<str, FileState> = Map.new()
+    pub opencode: Map<str, DbState> = Map.new()
+    @std.Json(rename: "lastSync", omit_empty) pub last_sync: Option<str> = .None
+    @std.Json(rename: "lastUpdateCheck", omit_empty) pub last_update_check: Option<i64> = .None
+}
+
+/// A missing or corrupt file starts over; deterministic UUIDs make the resend safe.
+pub fn read_state() -> State needs { std.sys.Env, std.sys.Fs } {
+    try { std.json.decode<State>(std.sys.Fs.read_text(state_path("state.json"))?)? } catch { _ => State {} }
+}
+
+pub fn write_state(s: State) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(tokscan_dir())?
+    std.sys.Fs.write_atomic(state_path("state.json"), std.json.encode(s))?
+}
+
+/// Not touched since the last sync, and nothing left to send.
+pub fn State.unchanged(s: State, f: FileInfo) -> bool {
+    let .Some(was) = s.files.get_view(f.key) else { return false }
+    std.f64.abs(was.mtime_ms - f.mtime_ms) < 0.01 && was.size == f.size && !was.pending
+}
+
+pub fn State.done_hour(s: State, group: str, tool: Tool) -> str {
+    if tool == .Opencode {
+        if s.opencode.get_view(group) is .Some(d) { d.done_hour.clone() } else { "" }
+    } else {
+        if s.files.get_view(group) is .Some(f) { f.done_hour.clone() } else { "" }
+    }
+}
+
+/// Read OpenCode messages completed from this time on.
+pub fn State.opencode_since(s: State, key: str, cutoff: str) -> i64 {
+    let d = sane_hour(s.done_hour(key, .Opencode), cutoff)
+    if d.is_empty() { 0 } else { hour_start_ms(d) + HOUR_MS }
+}
+
+pub fn hour_start_ms(hour: str) -> i64 { parse_iso_ms("$hour:00:00Z") ?? 0 }
+
+/// Last hour that is fully over (plus a grace period for late writes).
+pub fn cutoff_hour(now: i64) -> str { prefix(iso_ms(now - HOUR_MS - GRACE_MS), 13) }
+
+/// A watermark over a day ahead means the clock was wrong when it was set. Pull it back, or every
+/// real hour after it would be skipped forever.
+pub fn sane_hour(hour: str, cutoff: str) -> str {
+    let limit = prefix(iso_ms(hour_start_ms(cutoff) + DAY_MS), 13)
+    if hour > limit { cutoff.clone() } else { hour.clone() }
+}
+
+pub struct Bucket {
+    pub uuid: str
+    pub hour: str
+    /// Watermark group: the file key, or the OpenCode db key.
+    pub group: str
+    pub tool: Tool
+    pub env: str
+    pub model: str
+    pub repo: str
+    pub branch: str
+    pub calls: i64 = 0
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write: i64 = 0
+    pub cost: f64 = 0.0
+    pub unpriced: i64 = 0
+}
+
+pub fn Bucket.tokens(b: Bucket) -> i64 { b.input + b.output + b.cache_read + b.cache_write }
+
+pub fn is_allowed(repo: str, allow: [str]) -> bool {
+    let r = "${std.text.lower(repo)}/"
+    allow.any({ a => r.starts_with(if a.ends_with("/") { a.clone() } else { "$a/" }) })
+}
+
+pub fn source_group(c: Call) -> str {
+    if c.tool != .Opencode { return c.source.clone() }
+    c.source[0..std.text.rfind(c.source, "#") ?? c.source.len()].clone()
+}
+
+pub fn bucketize(calls: [Call], email: str, allow: [str]) -> Vec<Bucket> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Bucket> = []
+    for c in calls {
+        let allowed = is_allowed(c.repo, allow)
+        let repo = if allowed { c.repo.clone() } else { OTHER.clone() }
+        let branch = if allowed { c.branch.clone() } else { "" }
+        let hour = prefix(c.ts, 13)
+        let key = "$email|${c.source}|${c.model}|$repo|$branch|$hour"
+        let i = at.lookup(key) ?? out.len()
+        if i == out.len() {
+            out.push(Bucket { uuid: uuid_from(key), hour, group: source_group(c), tool: c.tool, env: c.env.clone(), model: c.model.clone(), repo, branch })
+            at.insert(key, i)
+        }
+        out[i].calls += 1
+        out[i].input += c.input
+        out[i].output += c.output
+        out[i].cache_read += c.cache_read
+        out[i].cache_write += c.cache_write_5m + c.cache_write_1h
+        if c.cost is .Some(x) { out[i].cost += x } else { out[i].unpriced += 1 }
+    }
+    out
+}
+
+/// RFC 4122 layout, version 5 / variant 10 bits, so PostHog accepts it.
+pub fn uuid_from(key: str) -> str {
+    let h = std.enc.hex_32(std.crypto.sha256(key))
+    let v = std.enc.hex_digit_lower(((std.enc.hex_nibble(h.byte(16)) ?? 0).to_u64() & 3) | 8)
+    let out = "${h[0..8]}-${h[8..12]}-5${h[13..16]}-"
+    out.push_byte(v)
+    out.push("${h[17..20]}-${h[20..32]}")
+    out
+}
+
+priv fn str_or_null(s: str) -> str { if s.is_empty() { "null" } else { json_str(s) } }
+
+/// One PostHog event as JSON. `$ip` and `$geoip_disable` stop PostHog attaching the sender's IP
+/// address or a location based on it.
+pub fn event_json(b: Bucket, email: str) -> str {
+    let who = json_str(email)
+    let cost = std.json.encode(std.f64.floor(b.cost * 1e6 + 0.5) / 1e6)
+    let props: Vec<str> = [
+        "\"tool\":\"${b.tool.name()}\"",
+        "\"model\":${json_str(b.model)}",
+        "\"repo\":${json_str(b.repo)}",
+        "\"branch\":${str_or_null(b.branch)}",
+        "\"issue\":${str_or_null(issue_from_branch(b.branch))}",
+        "\"env\":${json_str(b.env)}",
+        "\"os\":\"${platform()}\"",
+        "\"calls\":${b.calls}",
+        "\"input_tokens\":${b.input}",
+        "\"output_tokens\":${b.output}",
+        "\"cache_read_tokens\":${b.cache_read}",
+        "\"cache_write_tokens\":${b.cache_write}",
+        "\"total_tokens\":${b.tokens()}",
+        "\"cost_usd\":$cost",
+        "\"unpriced_calls\":${b.unpriced}",
+        "\"tokscan_version\":${json_str(VERSION)}",
+        "\"$$set\":{\"email\":$who}",
+        "\"$$ip\":null",
+        "\"$$geoip_disable\":true",
+    ]
+    "{\"event\":\"tokscan_usage\",\"distinct_id\":$who,\"uuid\":\"${b.uuid}\",\"timestamp\":\"${b.hour}:00:00.000Z\",\"properties\":{${std.text.join(props, ",")}}}"
+}
+
+pub struct SyncPlan {
+    pub buckets: Vec<Bucket>
+    pub next: State
+    pub email: str
+    /// Sources that failed to read this run (retried next run).
+    pub failed: u64
+}
+
+/// Work out what to send and the state after a successful send. Sends nothing.
+pub fn plan(fresh: bool) -> SyncPlan
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Fail } {
+    let cfg = settings()
+    if cfg.email.is_empty() {
+        fail Fail { msg: "No email. Run `git config --global user.email you@forwardpath.ai` or `tokscan config email you@forwardpath.ai`." }
+    }
+    let now = now_ms()
+    let cutoff = cutoff_hour(now)
+    let state = if fresh { State {} } else { read_state() }
+    let got = collect(0, [.Claude, .Codex, .Opencode], .Some(state), cutoff)
+
+    let pending: std.Set<str> = std.Set.new()
+    let buckets: Vec<Bucket> = []
+    for b in move bucketize(got.calls, cfg.email, cfg.allow) {
+        if b.hour > cutoff { let _ = pending.insert(b.group.clone()); continue }
+        if b.hour > sane_hour(state.done_hour(b.group, b.tool), cutoff) { buckets.push(b) }
+    }
+
+    advance(mut state, got.parsed, got.opencode_ok, pending, cutoff, now)
+    SyncPlan { buckets, next: state, email: cfg.email, failed: got.failed }
+}
+
+/// Advance watermarks, only for sources read cleanly this run. Failed reads keep their old
+/// watermark and are retried next run.
+pub fn advance(mut s: State, parsed: [FileInfo], dbs: [str], pending: std.Set<str>, cutoff: str, now: i64) {
+    let touched: std.Set<str> = std.Set.new()
+    for f in parsed {
+        let was = sane_hour(s.done_hour(f.key, .Claude), cutoff)
+        let done_hour = if was > cutoff { was } else { cutoff.clone() }
+        s.files.insert(f.key.clone(), FileState { mtime_ms: f.mtime_ms, size: f.size, done_hour, pending: pending.contains(f.key) })
+        let _ = touched.insert(f.key.clone())
+    }
+    for db in dbs {
+        let was = sane_hour(s.done_hour(db, .Opencode), cutoff)
+        s.opencode.insert(db.clone(), DbState { done_hour: if was > cutoff { was } else { cutoff.clone() } })
+    }
+    // Drop state for files untouched for 180 days. Absence from one listing is not enough: a dir
+    // can be missing for one run (env var unset under the scheduler, WSL not running) and reappear.
+    let old = cutoff_hour(now - 180 * DAY_MS)
+    let stale: Vec<str> = []
+    for k in s.files.keys_view() {
+        if s.done_hour(k, .Claude) < old && !touched.contains(k) { stale.push(k.clone()) }
+    }
+    for k in stale { let _ = s.files.remove(k) }
+    s.last_sync = .Some(iso_ms(now))
+}
+
+pub fn send(buckets: [Bucket], email: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let cfg = settings()
+    if cfg.posthog_key.is_empty() {
+        fail Fail { msg: "No PostHog key in this build. Set TOKSCAN_POSTHOG_KEY or `tokscan config posthogKey phc_...`." }
+    }
+    // Backfill goes through PostHog's historical path so it doesn't jam live ingestion.
+    let two_days_ago = iso_ms(now_ms() - 2 * DAY_MS)
+    for historical in [true, false] {
+        let batch: Vec<str> = []
+        for b in buckets {
+            if ("${b.hour}:00:00.000Z" < two_days_ago) != historical { continue }
+            batch.push(event_json(b, email))
+            if batch.len() == BATCH { send_batch(cfg, historical, batch)?; batch.clear() }
+        }
+        if !batch.is_empty() { send_batch(cfg, historical, batch)? }
+    }
+}
+
+priv fn send_batch(cfg: Settings, historical: bool, events: Vec<str>) needs { std.sys.Process } fails { Fail } {
+    let body = "{\"api_key\":${json_str(cfg.posthog_key)},\"historical_migration\":$historical,\"batch\":[${std.text.join(events, ",")}]}"
+    let (status, reply) = post_json("${cfg.posthog_host}/batch/", body, 60)?
+    if status < 200 || status > 299 { fail Fail { msg: "PostHog $status: ${prefix(reply, 300)}" } }
+}
+
+/// Append to sync.log. Logging must never break a sync.
+pub fn log(line: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let file = state_path("sync.log")
+    try {
+        std.sys.Fs.make_dir_all(tokscan_dir())?
+        if exists(file) { if std.sys.Fs.stat(file)?.len > 1_000_000 { std.sys.Fs.rename(file, "$file.1")? } }
+        let fd = std.sys.Fs.open(file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${iso_ms(now_ms())} $line\n")?
+    } catch { std.sys.IoError { .. } => () }
+}
