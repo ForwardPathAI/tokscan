@@ -16,6 +16,7 @@ jobs:
   # Blood links with the host's own system libraries, so each OS builds its own binary.
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { name: linux-x64, runner: blacksmith-4vcpu-ubuntu-2404 }
@@ -36,7 +37,7 @@ jobs:
             sudo apt-get install -y -qq --no-install-recommends clang lld musl-dev
           fi
           scripts/get-blood.sh .blood
-          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$PWD/.blood"; else echo "$PWD/.blood"; fi >> "$GITHUB_PATH"
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$PWD/.blood/bin"; else echo "$PWD/.blood"; fi >> "$GITHUB_PATH"
 
       - run: blood pkg fetch
       - run: blood --all-errors test

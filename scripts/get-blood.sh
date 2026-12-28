@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Download the pinned Blood compiler into a folder and check its SHA-256.
 #   scripts/get-blood.sh .blood && export PATH="$PWD/.blood:$PATH"
+# On Windows the compiler is in DIR/bin.
 # To upgrade: change `toolchain` in package.blood, then VERSION and the sums here
 # (from SHA256SUMS.txt in the Blood release).
 set -euo pipefail
