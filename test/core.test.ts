@@ -40,12 +40,12 @@ describe("Recognize digit-bearing Linear team keys in tokscan branches", () => {
     ["work/for2-1234-fix", "FOR2-1234"],
     ["for2-1234", "FOR2-1234"],
     ["FOR2-1234/fix", "FOR2-1234"],
-    ["origin/cursor/pod2-2530-scoped-assessment-15f9", "POD2-2530"],
+    ["origin/bot/abc2-30-example-15f9", "ABC2-30"],
     ["mack/cus-42-ties", "CUS-42"],
     ["web-12-header", "WEB-12"],
     ["setup-2-for2-9-x", "FOR2-9"],
     ["review2-3/for2-9", "FOR2-9"],
-    ["t3/feb4a1c2-feb4-4614-8201-754d2557c3d7/for2-9", "FOR2-9"],
+    ["t3/00000000-feb4-4000-8000-000000000001/for2-9", "FOR2-9"],
   ])("%s is a candidate for %s", (branch, want) => expect(issueFromBranch(branch)).toBe(want));
 
   test.each([
@@ -59,8 +59,8 @@ describe("Recognize digit-bearing Linear team keys in tokscan branches", () => {
     "nov30-2026",
     "coverage-v8-4.1.10",
     "dependabot/npm_and_yarn/vite-5.0.0",
-    "t3/e0e19a6c-feb4-4614-8201-754d2557c3d7",
-    "t3/f7db37af-1f2d7d84d0e6576c",
+    "t3/00000000-feb4-4000-8000-000000000002",
+    "t3/0a1b2c3d-1e2f3a4b5c6d7e8f",
   ])("%s names no issue", (branch) => expect(issueFromBranch(branch)).toBe(""));
 
   test("reaches the sent event and the local report, and stays out of the anonymous bucket", async () => {
