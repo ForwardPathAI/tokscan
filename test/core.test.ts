@@ -5,6 +5,7 @@ import path from "node:path";
 import { dedupeByKey, listFiles } from "../src/files.ts";
 import { priceCall } from "../src/pricing.ts";
 import { issueFromBranch, normalizeRemote } from "../src/repo.ts";
+import { table } from "../src/report.ts";
 import { parseClaudeFile } from "../src/sources/claude.ts";
 import { parseCodexFile } from "../src/sources/codex.ts";
 import { bucketize, cutoffHour, isAllowed, OTHER, toEvent, uuidFrom } from "../src/sync.ts";
@@ -32,6 +33,69 @@ test("issueFromBranch", () => {
   expect(issueFromBranch("t3/0553d250")).toBe("");
   expect(issueFromBranch("review-1")).toBe("");
   expect(issueFromBranch("setup-2-then-cus-5501-x")).toBe("CUS-5501");
+});
+
+describe("Recognize digit-bearing Linear team keys in tokscan branches", () => {
+  test.each([
+    ["work/for2-1234-fix", "FOR2-1234"],
+    ["for2-1234", "FOR2-1234"],
+    ["FOR2-1234/fix", "FOR2-1234"],
+    ["origin/cursor/pod2-2530-scoped-assessment-15f9", "POD2-2530"],
+    ["mack/cus-42-ties", "CUS-42"],
+    ["web-12-header", "WEB-12"],
+    ["setup-2-for2-9-x", "FOR2-9"],
+    ["review2-3/for2-9", "FOR2-9"],
+    ["t3/feb4a1c2-feb4-4614-8201-754d2557c3d7/for2-9", "FOR2-9"],
+  ])("%s is a candidate for %s", (branch, want) => expect(issueFromBranch(branch)).toBe(want));
+
+  test.each([
+    "review-2",
+    "review2-3",
+    "setup2-1",
+    "phase2-3-rollout",
+    "node20-1",
+    "oauth2-3",
+    "release/2026-12-30",
+    "nov30-2026",
+    "coverage-v8-4.1.10",
+    "dependabot/npm_and_yarn/vite-5.0.0",
+    "t3/e0e19a6c-feb4-4614-8201-754d2557c3d7",
+    "t3/f7db37af-1f2d7d84d0e6576c",
+  ])("%s names no issue", (branch) => expect(issueFromBranch(branch)).toBe(""));
+
+  test("reaches the sent event and the local report, and stays out of the anonymous bucket", async () => {
+    const f = path.join(tmp(), "s.jsonl");
+    const row = (id: string, gitBranch: string, cwd: string) => ({
+      type: "assistant",
+      sessionId: "s1",
+      cwd,
+      gitBranch,
+      requestId: id,
+      timestamp: "2026-11-01T10:00:00Z",
+      message: { id, model: "claude-opus-5-5", usage: { input_tokens: 2, output_tokens: 3 } },
+    });
+    writeFileSync(f, jsonl([row("a", "work/for2-1234-fix", "/work"), row("b", "mack/cus-42-x", "/work"), row("c", "review2-1", "/work"), row("d", "work/for2-77-secret", "/mine")]));
+    const calls = (await parseClaudeFile(f, f, "native")).map((c) => ({
+      ...c,
+      repo: c.cwd === "/work" ? "github.com/forwardpathai/a" : "github.com/someone/private",
+    }));
+
+    const sent = JSON.stringify(bucketize(calls, "me@x.ai", ["github.com/forwardpathai/"]).map((b) => toEvent(b, "me@x.ai")));
+    const events = (JSON.parse(sent) as ReturnType<typeof toEvent>[]).map((e) => [e.properties.repo, e.properties.branch, e.properties.issue]);
+    expect(events).toEqual([
+      ["github.com/forwardpathai/a", "work/for2-1234-fix", "FOR2-1234"],
+      ["github.com/forwardpathai/a", "mack/cus-42-x", "CUS-42"],
+      ["github.com/forwardpathai/a", "review2-1", null],
+      [OTHER, null, null],
+    ]);
+    expect(sent).not.toContain("for2-77");
+    expect(sent).not.toContain("private");
+
+    const report = table(calls, ["issue"], 10);
+    expect(report).toContain("FOR2-1234");
+    expect(report).toContain("CUS-42");
+    expect(report).not.toContain("REVIEW");
+  });
 });
 
 describe("claude", () => {
