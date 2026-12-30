@@ -119,11 +119,27 @@ const NOT_ISSUE = new Set(
   "ISSUE SETUP REVIEW FIX FEAT FEATURE BUG CHORE HOTFIX RELEASE TEST TASK STEP PHASE PART SPRINT DEMO POC SPIKE WIP AGENT PR V".split(" "),
 );
 
-/** Linear-style issue id from a branch name, e.g. "mack/pod-1860-fix-auth" -> "POD-1860". */
+// Words that often carry a number of their own ("node20-1", "oauth2-3"). These
+// rule out only a key with digits, so a plain team key such as WEB-12 still works.
+const NOT_NUMBERED_KEY = new Set(
+  "NODE BUN SHA MD UTF HTTP OAUTH VUE REACT WEB IPV DAY WEEK SPRINT ROUND PASS TRY ITER BATCH VER TIER LEVEL OPTION JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(" "),
+);
+
+const UUID = /[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi;
+// Letters, up to two digits, then the number. A version ("vite-5.0.0") is not a number.
+const ISSUE = /(?<![a-z0-9])([a-z]{2,6})(\d{0,2})-(\d+)(?!\d|\.\d)/gi;
+
+/**
+ * Linear-style issue id from a branch name, e.g. "mack/pod-1860-fix-auth" -> "POD-1860"
+ * and "work/for2-1234-fix" -> "FOR2-1234". Only a candidate: whoever reads it must
+ * check that the issue exists.
+ */
 export function issueFromBranch(branch: string): string {
-  for (const m of branch.matchAll(/(?:^|[^a-z])([a-z]{2,6})-(\d+)/gi)) {
-    const key = m[1]!.toUpperCase();
-    if (!NOT_ISSUE.has(key)) return `${key}-${m[2]}`;
+  for (const m of branch.replace(UUID, "").matchAll(ISSUE)) {
+    const word = m[1]!.toUpperCase();
+    const digits = m[2]!;
+    if (NOT_ISSUE.has(word) || (digits && NOT_NUMBERED_KEY.has(word))) continue;
+    return `${word}${digits}-${m[3]}`;
   }
   return "";
 }
